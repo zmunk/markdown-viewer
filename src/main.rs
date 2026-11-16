@@ -7,6 +7,10 @@ use std::{
 use eframe::egui;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
+mod markdown;
+#[cfg(test)]
+use markdown::layout as markdown_layout;
+
 const RELOAD_DELAY: Duration = Duration::from_millis(150);
 
 #[derive(Default)]
@@ -20,6 +24,7 @@ struct MarkdownViewer {
     reload_at: Option<Instant>,
     reset_scroll: bool,
     minimap_scroll: Option<f32>,
+    minimap_enabled: bool,
 }
 
 fn display_path(path: &std::path::Path) -> String {
@@ -59,54 +64,6 @@ fn heading_level(line: &str) -> Option<usize> {
     ((1..=6).contains(&level)
         && (line.len() == level || matches!(line.as_bytes()[level], b' ' | b'\t')))
     .then_some(level)
-}
-
-fn markdown_layout(text: &str, font: egui::FontId, color: egui::Color32) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = f32::INFINITY;
-    let mut fence: Option<(u8, usize)> = None;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start_matches(' ');
-        let indent = line.len() - trimmed.len();
-        let marker = trimmed.as_bytes().first().copied().unwrap_or_default();
-        let count = trimmed.bytes().take_while(|&byte| byte == marker).count();
-        let mut heading = None;
-        if let Some((opening, length)) = fence {
-            if indent <= 3
-                && marker == opening
-                && count >= length
-                && trimmed[count..].trim().is_empty()
-            {
-                fence = None;
-            }
-        } else if indent <= 3 && matches!(marker, b'`' | b'~') && count >= 3 {
-            fence = Some((marker, count));
-        } else {
-            heading = heading_level(line);
-        }
-        let mut line_font = font.clone();
-        if let Some(level) = heading {
-            line_font.size *= [2.0, 1.75, 1.5, 1.3, 1.15, 1.05][level - 1];
-            let body = trimmed[level..].trim_start_matches([' ', '\t']);
-            let content = body.trim_end_matches(['\r', '\n']);
-            let ending = &body[content.len()..];
-            let content = content.trim_end_matches([' ', '\t']);
-            let without_hashes = content.trim_end_matches('#');
-            let content = if without_hashes.is_empty() || without_hashes.ends_with([' ', '\t']) {
-                without_hashes.trim_end_matches([' ', '\t'])
-            } else {
-                content
-            };
-            job.append(
-                &format!("{content}{ending}"),
-                0.0,
-                egui::TextFormat::simple(line_font, color),
-            );
-        } else {
-            job.append(line, 0.0, egui::TextFormat::simple(line_font, color));
-        }
-    }
-    job
 }
 
 fn minimap(
@@ -281,6 +238,16 @@ impl eframe::App for MarkdownViewer {
         let ctx = ui.ctx().clone();
         self.process_events(&ctx);
 
+        egui::Panel::top("menu").show_inside(ui, |ui| {
+            egui::containers::menu::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("View", |ui| {
+                    if ui.checkbox(&mut self.minimap_enabled, "Minimap").clicked() {
+                        ui.close();
+                    }
+                });
+            });
+        });
+
         egui::Frame::new()
             .fill(egui::Color32::WHITE)
             .show(ui, |ui| {
@@ -298,10 +265,11 @@ impl eframe::App for MarkdownViewer {
                 return;
             }
             let font = egui::TextStyle::Monospace.resolve(ui.style());
-            let job = markdown_layout(&self.text, font, ui.visuals().text_color());
+            let (job, code_rows) =
+                markdown::layout_with_code_rows(&self.text, font, ui.visuals().text_color());
             let galley = ui.fonts_mut(|fonts| fonts.layout_job(job.clone()));
             let available = ui.available_rect_before_wrap();
-            let show_minimap = galley.size().y > available.height();
+            let show_minimap = self.minimap_enabled && galley.size().y > available.height();
             let mut content_rect = available;
             if show_minimap {
                 content_rect.max.x -= 88.0;
@@ -321,6 +289,21 @@ impl eframe::App for MarkdownViewer {
             let output = ui
                 .scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
                     scroll.show(ui, |ui| {
+                        let origin = ui.next_widget_position();
+                        let width = content_rect.width().max(galley.size().x);
+                        for &index in &code_rows {
+                            if let Some(row) = galley.rows.get(index) {
+                                let row_rect = row.rect();
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_max(
+                                        origin + egui::vec2(0.0, row_rect.top()),
+                                        origin + egui::vec2(width, row_rect.bottom()),
+                                    ),
+                                    0.0,
+                                    egui::Color32::from_gray(232),
+                                );
+                            }
+                        }
                         // An immutable buffer keeps selection/copy without allowing edits.
                         let mut text = job.text.as_str();
                         let mut layouter =
@@ -398,7 +381,7 @@ mod tests {
                         );
                     }
                 }
-                assert_eq!(galley.rows.len(), 10); // Includes blank and trailing rows.
+                assert_eq!(galley.rows.len(), 8); // Includes blank and trailing rows.
                 assert!(galley.rows[0].rect().height() > galley.rows[3].rect().height());
                 minimap(ui, map, &galley, 100.0, 0.0);
             });
@@ -417,7 +400,7 @@ mod tests {
             })
             .collect();
         assert_eq!(bars, expected);
-        assert_eq!(bars.len(), 8); // No missing body or fenced-code rows.
+        assert_eq!(bars.len(), 6); // No missing body or fenced-code rows.
         assert!(bars.iter().any(|bar| bar.right() == map.right()));
     }
 
@@ -506,13 +489,14 @@ mod tests {
         let job = markdown_layout(text, egui::FontId::monospace(14.0), egui::Color32::BLACK);
         assert_eq!(
             job.text,
-            "One\nTwo\nThree\nFour\nFive\nSix\nbody\n```md\n# code\n```\n~~~\n# also code\n~~~\n"
+            "One\nTwo\nThree\nFour\nFive\nSix\nbody\n# code\n# also code\n"
         );
-        let sizes: Vec<_> = job
+        let mut sizes: Vec<_> = job
             .sections
             .iter()
             .map(|section| section.format.font_id.size)
             .collect();
+        sizes.dedup();
         assert!(sizes[..7].windows(2).all(|pair| pair[0] > pair[1]));
         assert!(sizes[7..].iter().all(|&size| size == 14.0));
     }
@@ -521,7 +505,7 @@ mod tests {
     fn hides_heading_markers_only() {
         let text = "   ## Heading ##\n# C#\n#\n#hashtag\n    # code\n";
         let job = markdown_layout(text, egui::FontId::monospace(14.0), egui::Color32::BLACK);
-        assert_eq!(job.text, "Heading\nC#\n\n#hashtag\n    # code\n");
+        assert_eq!(job.text, "Heading\nC#\n\n#hashtag\n# code\n");
     }
 
     #[test]
@@ -610,12 +594,16 @@ fn main() -> eframe::Result {
             ..Default::default()
         },
         Box::new(move |creation_context| {
+            markdown::install_fonts(&creation_context.egui_ctx);
             let mut visuals = egui::Visuals::light();
             let background = egui::Color32::from_rgb(250, 249, 246);
             visuals.panel_fill = background;
             visuals.window_fill = background;
             creation_context.egui_ctx.set_visuals(visuals);
-            let mut viewer = MarkdownViewer::default();
+            let mut viewer = MarkdownViewer {
+                minimap_enabled: true,
+                ..Default::default()
+            };
             viewer.open(path, &creation_context.egui_ctx);
             Ok(Box::new(viewer))
         }),

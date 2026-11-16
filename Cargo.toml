@@ -6,3 +6,5 @@ edition = "2024"
 [dependencies]
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "clipboard"] }
 notify = "8.2"
+fontdb = "0.23"
+unicode-width = "0.2"
