@@ -25,6 +25,15 @@ struct MarkdownViewer {
     reset_scroll: bool,
     minimap_scroll: Option<f32>,
     minimap_enabled: bool,
+    layout_cache: Option<LayoutCache>,
+}
+
+struct LayoutCache {
+    font: egui::FontId,
+    color: egui::Color32,
+    job: egui::text::LayoutJob,
+    code_rows: Vec<usize>,
+    galley: std::sync::Arc<egui::Galley>,
 }
 
 fn display_path(path: &std::path::Path) -> String {
@@ -188,6 +197,7 @@ impl MarkdownViewer {
         match std::fs::read_to_string(path) {
             Ok(text) => {
                 self.text = text;
+                self.layout_cache = None;
                 self.error = None;
             }
             Err(error) => {
@@ -265,9 +275,27 @@ impl eframe::App for MarkdownViewer {
                 return;
             }
             let font = egui::TextStyle::Monospace.resolve(ui.style());
-            let (job, code_rows) =
-                markdown::layout_with_code_rows(&self.text, font, ui.visuals().text_color());
-            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job.clone()));
+            let color = ui.visuals().text_color();
+            let needs_rebuild = match &self.layout_cache {
+                Some(cache) => cache.font != font || cache.color != color,
+                None => true,
+            };
+            if needs_rebuild {
+                let (job, code_rows) =
+                    markdown::layout_with_code_rows(&self.text, font.clone(), color);
+                let galley = ui.fonts_mut(|fonts| fonts.layout_job(job.clone()));
+                self.layout_cache = Some(LayoutCache {
+                    font,
+                    color,
+                    job,
+                    code_rows,
+                    galley,
+                });
+            }
+            let cache = self.layout_cache.as_ref().unwrap();
+            let job = &cache.job;
+            let code_rows = &cache.code_rows;
+            let galley = cache.galley.clone();
             let available = ui.available_rect_before_wrap();
             let show_minimap = self.minimap_enabled && galley.size().y > available.height();
             let mut content_rect = available;
@@ -288,12 +316,19 @@ impl eframe::App for MarkdownViewer {
             }
             let output = ui
                 .scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
-                    scroll.show(ui, |ui| {
+                    scroll.show_viewport(ui, |ui, viewport| {
                         let origin = ui.next_widget_position();
                         let width = content_rect.width().max(galley.size().x);
-                        for &index in &code_rows {
+                        // Only paint code-block backgrounds for rows that are actually
+                        // visible; the document can contain far more code rows than fit
+                        // on screen, and painting all of them every frame is a major
+                        // source of scroll lag.
+                        for &index in code_rows {
                             if let Some(row) = galley.rows.get(index) {
                                 let row_rect = row.rect();
+                                if !viewport.intersects(row_rect) {
+                                    continue;
+                                }
                                 ui.painter().rect_filled(
                                     egui::Rect::from_min_max(
                                         origin + egui::vec2(0.0, row_rect.top()),
