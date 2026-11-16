@@ -19,6 +19,7 @@ struct MarkdownViewer {
     events: Option<Receiver<notify::Result<notify::Event>>>,
     reload_at: Option<Instant>,
     reset_scroll: bool,
+    minimap_scroll: Option<f32>,
 }
 
 fn display_path(path: &std::path::Path) -> String {
@@ -45,6 +46,140 @@ fn display_path(path: &std::path::Path) -> String {
         }
     }
     original.into_owned()
+}
+
+fn heading_level(line: &str) -> Option<usize> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let spaces = line.len() - line.trim_start_matches(' ').len();
+    if spaces > 3 {
+        return None;
+    }
+    let line = &line[spaces..];
+    let level = line.bytes().take_while(|&byte| byte == b'#').count();
+    ((1..=6).contains(&level)
+        && (line.len() == level || matches!(line.as_bytes()[level], b' ' | b'\t')))
+    .then_some(level)
+}
+
+fn markdown_layout(text: &str, font: egui::FontId, color: egui::Color32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    let mut fence: Option<(u8, usize)> = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        let marker = trimmed.as_bytes().first().copied().unwrap_or_default();
+        let count = trimmed.bytes().take_while(|&byte| byte == marker).count();
+        let mut heading = None;
+        if let Some((opening, length)) = fence {
+            if indent <= 3
+                && marker == opening
+                && count >= length
+                && trimmed[count..].trim().is_empty()
+            {
+                fence = None;
+            }
+        } else if indent <= 3 && matches!(marker, b'`' | b'~') && count >= 3 {
+            fence = Some((marker, count));
+        } else {
+            heading = heading_level(line);
+        }
+        let mut line_font = font.clone();
+        if let Some(level) = heading {
+            line_font.size *= [2.0, 1.75, 1.5, 1.3, 1.15, 1.05][level - 1];
+            let body = trimmed[level..].trim_start_matches([' ', '\t']);
+            let content = body.trim_end_matches(['\r', '\n']);
+            let ending = &body[content.len()..];
+            let content = content.trim_end_matches([' ', '\t']);
+            let without_hashes = content.trim_end_matches('#');
+            let content = if without_hashes.is_empty() || without_hashes.ends_with([' ', '\t']) {
+                without_hashes.trim_end_matches([' ', '\t'])
+            } else {
+                content
+            };
+            job.append(
+                &format!("{content}{ending}"),
+                0.0,
+                egui::TextFormat::simple(line_font, color),
+            );
+        } else {
+            job.append(line, 0.0, egui::TextFormat::simple(line_font, color));
+        }
+    }
+    job
+}
+
+fn minimap(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    galley: &egui::Galley,
+    viewport: f32,
+    offset: f32,
+) -> Option<f32> {
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with("minimap"),
+        egui::Sense::click_and_drag(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, egui::Color32::from_gray(235));
+    // Use the displayed rows, including empty rows and variable heading heights.
+    // Scale width independently so long lines cannot squash the map vertically.
+    let y_scale = rect.height() / galley.size().y.max(1.0);
+    let x_scale = y_scale.min(0.15);
+    let color = egui::Color32::from_gray(170);
+    for row in &galley.rows {
+        let row_rect = row.rect();
+        let bar = egui::Rect::from_center_size(
+            egui::pos2(
+                rect.left() + row_rect.width() * x_scale * 0.5,
+                rect.top() + row_rect.center().y * y_scale,
+            ),
+            egui::vec2(
+                row_rect.width() * x_scale,
+                row_rect.height() * y_scale * 0.6,
+            ),
+        );
+        // Empty rows leave their proportional gap; long rows stop at the map edge.
+        if bar.is_positive() {
+            painter.rect_filled(bar.intersect(rect), 0.0, color);
+        }
+    }
+    let max_offset = (galley.size().y - viewport).max(0.0);
+    let thumb_height = (rect.height() * viewport / galley.size().y)
+        .clamp(12.0_f32.min(rect.height()), rect.height());
+    let travel = rect.height() - thumb_height;
+    let thumb_top = rect.top() + travel * offset / max_offset.max(1.0);
+    let thumb = egui::Rect::from_min_size(
+        egui::pos2(rect.left(), thumb_top),
+        egui::vec2(rect.width(), thumb_height),
+    );
+    painter.rect_filled(
+        thumb,
+        2.0,
+        egui::Color32::from_rgba_unmultiplied(70, 110, 170, 65),
+    );
+    // Keep the pointer's grab position when dragging the viewport indicator.
+    let grab_id = response.id.with("grab");
+    if response.is_pointer_button_down_on() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let grab = ui.ctx().data_mut(|data| {
+                *data.get_temp_mut_or_insert_with(grab_id, || {
+                    if thumb.contains(pointer) {
+                        pointer.y - thumb.top()
+                    } else {
+                        thumb_height / 2.0
+                    }
+                })
+            });
+            return Some(
+                ((pointer.y - rect.top() - grab) / travel.max(1.0)).clamp(0.0, 1.0) * max_offset,
+            );
+        }
+    } else {
+        ui.ctx().data_mut(|data| data.remove::<f32>(grab_id));
+    }
+    None
 }
 
 impl MarkdownViewer {
@@ -162,39 +297,232 @@ impl eframe::App for MarkdownViewer {
             if self.path.is_none() {
                 return;
             }
+            let font = egui::TextStyle::Monospace.resolve(ui.style());
+            let job = markdown_layout(&self.text, font, ui.visuals().text_color());
+            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job.clone()));
+            let available = ui.available_rect_before_wrap();
+            let show_minimap = galley.size().y > available.height();
+            let mut content_rect = available;
+            if show_minimap {
+                content_rect.max.x -= 88.0;
+            }
             let mut scroll = egui::ScrollArea::both().auto_shrink([false, false]);
+            if show_minimap {
+                scroll = scroll
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+            }
+            if let Some(offset) = self.minimap_scroll.take() {
+                scroll = scroll.vertical_scroll_offset(offset);
+            }
             if self.reset_scroll {
                 scroll = scroll.scroll_offset(egui::Vec2::ZERO);
                 self.reset_scroll = false;
             }
-            scroll.show(ui, |ui| {
-                // An immutable text buffer allows selection/copy without editing.
-                let mut text = self.text.as_str();
-                let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _width: f32| {
-                    ui.fonts_mut(|fonts| {
-                        fonts.layout_no_wrap(
-                            text.as_str().to_owned(),
-                            egui::TextStyle::Monospace.resolve(ui.style()),
-                            ui.visuals().text_color(),
-                        )
+            let output = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                    scroll.show(ui, |ui| {
+                        // An immutable buffer keeps selection/copy without allowing edits.
+                        let mut text = job.text.as_str();
+                        let mut layouter =
+                            |_ui: &egui::Ui, _text: &dyn egui::TextBuffer, _width: f32| {
+                                galley.clone()
+                            };
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .font(egui::TextStyle::Monospace)
+                                .frame(egui::Frame::NONE)
+                                .margin(egui::Vec2::ZERO)
+                                .desired_rows(1)
+                                .desired_width(f32::INFINITY)
+                                .layouter(&mut layouter),
+                        );
                     })
-                };
-                ui.add(
-                    egui::TextEdit::multiline(&mut text)
-                        .font(egui::TextStyle::Monospace)
-                        .frame(egui::Frame::NONE)
-                        .desired_width(f32::INFINITY)
-                        .layouter(&mut layouter),
+                })
+                .inner;
+            if show_minimap {
+                let map_rect = egui::Rect::from_min_max(
+                    egui::pos2(content_rect.right() + 8.0, available.top()),
+                    available.right_bottom(),
                 );
-            });
+                if let Some(offset) = minimap(
+                    ui,
+                    map_rect,
+                    &galley,
+                    output.inner_rect.height(),
+                    output.state.clamped_offset().y,
+                ) {
+                    self.minimap_scroll = Some(offset);
+                    ui.ctx().request_repaint();
+                }
+            }
         });
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::display_path;
+    use super::{display_path, egui, heading_level, markdown_layout, minimap};
     use std::path::Path;
+
+    #[test]
+    fn minimap_uses_displayed_row_geometry() {
+        let ctx = egui::Context::default();
+        let text = format!(
+            "# Title\n\n## Subtitle\nbody\nbody\n```\n# code\n{}\n```\n",
+            "x".repeat(1000)
+        );
+        let map = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(80.0, 200.0));
+        let mut expected = Vec::new();
+        let mut color = egui::Color32::BLACK;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                color = egui::Color32::from_gray(170);
+                let job = markdown_layout(&text, egui::FontId::monospace(14.0), color);
+                let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                let scale = map.height() / galley.size().y;
+                for row in &galley.rows {
+                    let row = row.rect();
+                    if row.width() > 0.0 {
+                        expected.push(
+                            egui::Rect::from_center_size(
+                                egui::pos2(
+                                    map.left() + row.width() * scale.min(0.15) * 0.5,
+                                    map.top() + row.center().y * scale,
+                                ),
+                                egui::vec2(
+                                    row.width() * scale.min(0.15),
+                                    row.height() * scale * 0.6,
+                                ),
+                            )
+                            .intersect(map),
+                        );
+                    }
+                }
+                assert_eq!(galley.rows.len(), 10); // Includes blank and trailing rows.
+                assert!(galley.rows[0].rect().height() > galley.rows[3].rect().height());
+                minimap(ui, map, &galley, 100.0, 0.0);
+            });
+        });
+        // Headless tests intentionally discard texture uploads.
+        output.textures_delta.clear();
+        let bars: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                if let egui::Shape::Rect(rect) = &shape.shape {
+                    (rect.fill == color).then_some(rect.rect)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(bars, expected);
+        assert_eq!(bars.len(), 8); // No missing body or fenced-code rows.
+        assert!(bars.iter().any(|bar| bar.right() == map.right()));
+    }
+
+    #[test]
+    fn minimap_navigation_preserves_grab_offset() {
+        let ctx = egui::Context::default();
+        let map = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(80.0, 200.0));
+        let text = "body\n".repeat(100);
+        let mut height = 0.0;
+        let mut frame = |events, offset| {
+            let mut requested = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let job = markdown_layout(
+                            &text,
+                            egui::FontId::monospace(14.0),
+                            egui::Color32::BLACK,
+                        );
+                        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                        height = galley.size().y;
+                        requested = minimap(ui, map, &galley, 100.0, offset);
+                    });
+                },
+            );
+            // No renderer consumes texture uploads in this headless test.
+            output.textures_delta.clear();
+            (requested, height)
+        };
+        let (_, height) = frame(Vec::new(), 0.0);
+        let max_offset = height - 100.0;
+        let thumb_height = (map.height() * 100.0 / height).clamp(12.0, map.height());
+        let travel = map.height() - thumb_height;
+        let grab = 3.0;
+        let pointer = egui::pos2(map.center().x, map.top() + grab);
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (requested, _) = frame(
+            vec![egui::Event::PointerMoved(pointer), press(pointer, true)],
+            0.0,
+        );
+        assert!(requested.unwrap().abs() < 0.01);
+        for fraction in [0.5, 1.0, 0.0] {
+            let pointer = egui::pos2(map.center().x, map.top() + travel * fraction + grab);
+            let (requested, _) = frame(
+                vec![egui::Event::PointerMoved(pointer)],
+                max_offset * fraction,
+            );
+            assert!((requested.unwrap() - max_offset * fraction).abs() < 0.01);
+        }
+        frame(vec![press(pointer, false)], 0.0);
+        let pointer = map.center();
+        let (requested, _) = frame(
+            vec![egui::Event::PointerMoved(pointer), press(pointer, true)],
+            0.0,
+        );
+        assert!((requested.unwrap() - max_offset * 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn recognizes_atx_headings() {
+        for level in 1..=6 {
+            assert_eq!(
+                heading_level(&format!("{} title\n", "#".repeat(level))),
+                Some(level)
+            );
+        }
+        assert_eq!(heading_level("   ## title"), Some(2));
+        assert_eq!(heading_level("#"), Some(1));
+        for line in ["#hashtag", "####### title", "    # code", "ordinary text"] {
+            assert_eq!(heading_level(line), None);
+        }
+    }
+
+    #[test]
+    fn scales_headings_but_not_fenced_code() {
+        let text = "# One\n## Two\n### Three\n#### Four\n##### Five\n###### Six\nbody\n```md\n# code\n```\n~~~\n# also code\n~~~\n";
+        let job = markdown_layout(text, egui::FontId::monospace(14.0), egui::Color32::BLACK);
+        assert_eq!(
+            job.text,
+            "One\nTwo\nThree\nFour\nFive\nSix\nbody\n```md\n# code\n```\n~~~\n# also code\n~~~\n"
+        );
+        let sizes: Vec<_> = job
+            .sections
+            .iter()
+            .map(|section| section.format.font_id.size)
+            .collect();
+        assert!(sizes[..7].windows(2).all(|pair| pair[0] > pair[1]));
+        assert!(sizes[7..].iter().all(|&size| size == 14.0));
+    }
+
+    #[test]
+    fn hides_heading_markers_only() {
+        let text = "   ## Heading ##\n# C#\n#\n#hashtag\n    # code\n";
+        let job = markdown_layout(text, egui::FontId::monospace(14.0), egui::Color32::BLACK);
+        assert_eq!(job.text, "Heading\nC#\n\n#hashtag\n    # code\n");
+    }
 
     #[test]
     fn formats_wsl_paths() {
