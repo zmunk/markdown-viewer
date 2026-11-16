@@ -1,0 +1,8 @@
+[package]
+name = "markdown-viewer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "clipboard"] }
+notify = "8.2"
