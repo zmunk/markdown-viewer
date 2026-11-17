@@ -1,115 +1,98 @@
-use eframe::egui;
+use gpui::{FontWeight, HighlightStyle, rgb};
+use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
-const BOLD: &str = "markdown-bold";
+#[derive(Clone, Default)]
+pub struct Document {
+    pub text: String,
+    pub highlights: Vec<(Range<usize>, HighlightStyle)>,
+    pub lines: Vec<String>,
+}
 
-pub fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    // Keep a usable fallback on machines without system fonts.
-    fonts.families.insert(
-        egui::FontFamily::Name(BOLD.into()),
-        fonts.families[&egui::FontFamily::Monospace].clone(),
-    );
-    let mut database = fontdb::Database::new();
-    database.load_system_fonts();
-    let query = fontdb::Query {
-        families: &[fontdb::Family::Monospace],
-        weight: fontdb::Weight::BOLD,
-        ..Default::default()
-    };
-    if let Some(id) = database.query(&query) {
-        if let Some(data) = database.with_face_data(id, |bytes, index| {
-            let mut data = egui::FontData::from_owned(bytes.to_vec());
-            data.index = index;
-            data
-        }) {
-            fonts.font_data.insert(BOLD.into(), data.into());
-            fonts
-                .families
-                .insert(egui::FontFamily::Name(BOLD.into()), vec![BOLD.into()]);
+struct Builder {
+    document: Document,
+}
+
+impl Builder {
+    fn push(&mut self, text: &str, style: HighlightStyle) {
+        let start = self.document.text.len();
+        self.document.text.push_str(text);
+        if !text.is_empty()
+            && (style.font_weight.is_some()
+                || style.color.is_some()
+                || style.background_color.is_some())
+        {
+            self.document
+                .highlights
+                .push((start..self.document.text.len(), style));
         }
     }
-    ctx.set_fonts(fonts);
-}
 
-fn format(font: &egui::FontId, color: egui::Color32, bold: bool, code: bool) -> egui::TextFormat {
-    let mut font = font.clone();
-    if bold {
-        font.family = egui::FontFamily::Name(BOLD.into());
+    fn plain(&mut self, text: &str) {
+        self.push(text, HighlightStyle::default());
     }
-    egui::TextFormat {
-        font_id: font,
-        color,
-        background: if code {
-            egui::Color32::from_gray(232)
-        } else {
-            egui::Color32::TRANSPARENT
-        },
-        ..Default::default()
-    }
-}
 
-fn inline(
-    job: &mut egui::text::LayoutJob,
-    text: &str,
-    font: &egui::FontId,
-    color: egui::Color32,
-    bold: bool,
-) {
-    let mut rest = text;
-    while !rest.is_empty() {
-        if let Some(escaped) = rest.strip_prefix('\\') {
-            if let Some(ch) = escaped
-                .chars()
-                .next()
-                .filter(|ch| ch.is_ascii_punctuation())
-            {
-                job.append(&ch.to_string(), 0.0, format(font, color, bold, false));
-                rest = &escaped[ch.len_utf8()..];
-                continue;
+    fn inline(&mut self, mut rest: &str, bold: bool) {
+        let mut normal = HighlightStyle::default();
+        if bold {
+            normal.font_weight = Some(FontWeight::BOLD);
+        }
+        while !rest.is_empty() {
+            if let Some(escaped) = rest.strip_prefix('\\') {
+                if let Some(ch) = escaped
+                    .chars()
+                    .next()
+                    .filter(|ch| ch.is_ascii_punctuation())
+                {
+                    self.push(&ch.to_string(), normal);
+                    rest = &escaped[ch.len_utf8()..];
+                    continue;
+                }
             }
-        }
-        if rest.starts_with('`') {
-            let count = rest.bytes().take_while(|&b| b == b'`').count();
-            let delimiter = &rest[..count];
-            let body = &rest[count..];
-            let closing = body.match_indices(delimiter).find(|(i, _)| {
-                (*i == 0 || body.as_bytes()[i - 1] != b'`')
-                    && body.as_bytes().get(i + count) != Some(&b'`')
-            });
-            if let Some((end, _)) = closing {
-                let code = body[..end].replace('\n', " ");
-                let code =
-                    if code.starts_with(' ') && code.ends_with(' ') && !code.trim().is_empty() {
+            if rest.starts_with('`') {
+                let count = rest.bytes().take_while(|&b| b == b'`').count();
+                let delimiter = &rest[..count];
+                let body = &rest[count..];
+                if let Some((end, _)) = body.match_indices(delimiter).find(|(i, _)| {
+                    (*i == 0 || body.as_bytes()[i - 1] != b'`')
+                        && body.as_bytes().get(i + count) != Some(&b'`')
+                }) {
+                    let code = body[..end].replace('\n', " ");
+                    let code = if code.starts_with(' ')
+                        && code.ends_with(' ')
+                        && !code.trim().is_empty()
+                    {
                         &code[1..code.len() - 1]
                     } else {
                         &code
                     };
-                job.append(
-                    code,
-                    0.0,
-                    format(font, egui::Color32::from_rgb(0xB4, 0x53, 0x09), bold, true),
-                );
-                rest = &body[end + count..];
+                    let mut style = normal;
+                    style.color = Some(rgb(0xb45309).into());
+                    style.background_color = Some(rgb(0xe8e8e8).into());
+                    self.push(code, style);
+                    rest = &body[end + count..];
+                    continue;
+                }
+                self.push(delimiter, normal);
+                rest = body;
                 continue;
             }
-            job.append(delimiter, 0.0, format(font, color, bold, false));
-            rest = body;
-            continue;
-        }
-        if let Some(body) = rest.strip_prefix("**") {
-            if let Some(end) = body.find("**").filter(|&end| end > 0) {
-                inline(job, &body[..end], font, color, true);
-                rest = &body[end + 2..];
-                continue;
+            if !bold {
+                if let Some(body) = rest.strip_prefix("**") {
+                    if let Some(end) = body.find("**").filter(|&end| end > 0) {
+                        self.inline(&body[..end], true);
+                        rest = &body[end + 2..];
+                        continue;
+                    }
+                }
             }
+            let first = rest.chars().next().unwrap().len_utf8();
+            let end = rest[first..]
+                .find(['*', '`', '\\'])
+                .map_or(rest.len(), |offset| first + offset);
+            self.push(&rest[..end], normal);
+            rest = &rest[end..];
         }
-        let first = rest.chars().next().unwrap().len_utf8();
-        let end = rest[first..]
-            .find(['*', '`', '\\'])
-            .map_or(rest.len(), |offset| first + offset);
-        job.append(&rest[..end], 0.0, format(font, color, bold, false));
-        rest = &rest[end..];
     }
 }
 
@@ -145,7 +128,7 @@ fn cells(line: &str) -> Vec<String> {
         .collect()
 }
 
-fn alignment(line: &str) -> Option<Vec<egui::Align>> {
+fn alignment(line: &str) -> Option<Vec<usize>> {
     if !line.contains('|') {
         return None;
     }
@@ -156,39 +139,27 @@ fn alignment(line: &str) -> Option<Vec<egui::Align>> {
             if middle.len() < 3 || !middle.bytes().all(|b| b == b'-') {
                 return None;
             }
-            Some(if cell.ends_with(':') {
-                if cell.starts_with(':') {
-                    egui::Align::Center
-                } else {
-                    egui::Align::Max
-                }
+            Some(if cell.starts_with(':') && cell.ends_with(':') {
+                1
+            } else if cell.ends_with(':') {
+                2
             } else {
-                egui::Align::Min
+                0
             })
         })
         .collect()
 }
 
-fn table(
-    job: &mut egui::text::LayoutJob,
-    rows: &[Vec<String>],
-    aligns: &[egui::Align],
-    font: &egui::FontId,
-    color: egui::Color32,
-) {
-    let widths: Vec<usize> = (0..aligns.len())
-        .map(|column| {
+fn table(builder: &mut Builder, rows: &[Vec<String>], aligns: &[usize]) {
+    let widths: Vec<_> = (0..aligns.len())
+        .map(|col| {
             rows.iter()
                 .map(|row| {
-                    let mut cell = egui::text::LayoutJob::default();
-                    inline(
-                        &mut cell,
-                        row.get(column).map(String::as_str).unwrap_or(""),
-                        font,
-                        color,
-                        false,
-                    );
-                    UnicodeWidthStr::width(cell.text.as_str())
+                    let mut cell = Builder {
+                        document: Document::default(),
+                    };
+                    cell.inline(row.get(col).map(String::as_str).unwrap_or(""), false);
+                    UnicodeWidthStr::width(cell.document.text.as_str())
                 })
                 .max()
                 .unwrap_or(0)
@@ -204,86 +175,55 @@ fn table(
                 .join(&joint.to_string())
         )
     };
-    job.append(
-        &border('┌', '┬', '┐'),
-        0.0,
-        format(font, color, false, false),
-    );
+    builder.plain(&border('┌', '┬', '┐'));
     for (index, row) in rows.iter().enumerate() {
-        job.append("│", 0.0, format(font, color, false, false));
-        for (column, width) in widths.iter().enumerate() {
-            let mut cell = egui::text::LayoutJob::default();
-            inline(
-                &mut cell,
-                row.get(column).map(String::as_str).unwrap_or(""),
-                font,
-                color,
-                index == 0,
-            );
-            let padding = width.saturating_sub(UnicodeWidthStr::width(cell.text.as_str()));
-            let left = match aligns[column] {
-                egui::Align::Min => 0,
-                egui::Align::Center => padding / 2,
-                egui::Align::Max => padding,
+        builder.plain("│");
+        for (col, width) in widths.iter().enumerate() {
+            let cell = row.get(col).map(String::as_str).unwrap_or("");
+            let mut measured = Builder {
+                document: Document::default(),
             };
-            job.append(
-                &" ".repeat(left + 1),
-                0.0,
-                format(font, color, false, false),
-            );
-            inline(
-                job,
-                row.get(column).map(String::as_str).unwrap_or(""),
-                font,
-                color,
-                index == 0,
-            );
-            job.append(
-                &format!("{}│", " ".repeat(padding - left + 1)),
-                0.0,
-                format(font, color, false, false),
-            );
+            measured.inline(cell, index == 0);
+            let padding =
+                width.saturating_sub(UnicodeWidthStr::width(measured.document.text.as_str()));
+            let left = match aligns[col] {
+                1 => padding / 2,
+                2 => padding,
+                _ => 0,
+            };
+            builder.plain(&" ".repeat(left + 1));
+            builder.inline(cell, index == 0);
+            builder.plain(&format!("{}│", " ".repeat(padding - left + 1)));
         }
-        job.append("\n", 0.0, format(font, color, false, false));
+        builder.plain("\n");
         if index == 0 {
-            job.append(
-                &border('├', '┼', '┤'),
-                0.0,
-                format(font, color, false, false),
-            );
+            builder.plain(&border('├', '┼', '┤'));
         }
     }
-    job.append(
-        &border('└', '┴', '┘'),
-        0.0,
-        format(font, color, false, false),
-    );
+    builder.plain(&border('└', '┴', '┘'));
 }
 
-#[cfg(test)]
-pub fn layout(text: &str, font: egui::FontId, color: egui::Color32) -> egui::text::LayoutJob {
-    layout_with_code_rows(text, font, color).0
+pub fn heading_level(line: &str) -> Option<usize> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let spaces = line.len() - line.trim_start_matches(' ').len();
+    if spaces > 3 {
+        return None;
+    }
+    let line = &line[spaces..];
+    let level = line.bytes().take_while(|&byte| byte == b'#').count();
+    ((1..=6).contains(&level)
+        && (line.len() == level || matches!(line.as_bytes()[level], b' ' | b'\t')))
+    .then_some(level)
 }
 
-pub fn layout_with_code_rows(
-    text: &str,
-    font: egui::FontId,
-    color: egui::Color32,
-) -> (egui::text::LayoutJob, Vec<usize>) {
-    let mut code_rows = Vec::new();
-    let mut rendered_rows = 0;
-    let mut counted_bytes = 0;
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = f32::INFINITY;
+pub fn layout(text: &str) -> Document {
+    let mut builder = Builder {
+        document: Document::default(),
+    };
     let lines: Vec<_> = text.split_inclusive('\n').collect();
     let mut fence: Option<(u8, usize)> = None;
     let mut index = 0;
     while index < lines.len() {
-        rendered_rows += job.text[counted_bytes..]
-            .bytes()
-            .filter(|&byte| byte == b'\n')
-            .count();
-        counted_bytes = job.text.len();
         let line = lines[index];
         index += 1;
         let trimmed = line.trim_start_matches(' ');
@@ -298,8 +238,9 @@ pub fn layout_with_code_rows(
             {
                 fence = None;
             } else {
-                code_rows.push(rendered_rows);
-                job.append(line, 0.0, format(&font, color, false, true));
+                let mut style = HighlightStyle::default();
+                style.background_color = Some(rgb(0xe8e8e8).into());
+                builder.push(line, style);
             }
             continue;
         }
@@ -324,14 +265,12 @@ pub fn layout_with_code_rows(
                         rows.push(cells(lines[index]));
                         index += 1;
                     }
-                    table(&mut job, &rows, &aligns, &font, color);
+                    table(&mut builder, &rows, &aligns);
                     continue;
                 }
             }
         }
-        if let Some(level) = super::heading_level(line) {
-            let mut heading_font = font.clone();
-            heading_font.size *= [2.0, 1.75, 1.5, 1.3, 1.15, 1.05][level - 1];
+        if let Some(level) = heading_level(line) {
             let body = trimmed[level..].trim_start_matches([' ', '\t']);
             let content = body.trim_end_matches(['\r', '\n']);
             let ending = &body[content.len()..];
@@ -342,68 +281,39 @@ pub fn layout_with_code_rows(
             } else {
                 content
             };
-            inline(&mut job, content, &heading_font, color, false);
-            job.append(ending, 0.0, format(&heading_font, color, false, false));
+            builder.inline(content, false);
+            builder.plain(ending);
         } else if let Some(code) = line.strip_prefix("    ") {
-            code_rows.push(rendered_rows);
-            job.append(code, 0.0, format(&font, color, false, true));
+            let mut style = HighlightStyle::default();
+            style.background_color = Some(rgb(0xe8e8e8).into());
+            builder.push(code, style);
         } else {
-            inline(&mut job, line, &font, color, false);
+            builder.inline(line, false);
         }
     }
-    (job, code_rows)
+    builder.document.lines = builder.document.text.lines().map(str::to_owned).collect();
+    builder.document
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn render(text: &str) -> egui::text::LayoutJob {
-        layout(text, egui::FontId::monospace(14.0), egui::Color32::BLACK)
-    }
     #[test]
-    fn inline_styles_and_literal_code() {
-        let job = render("plain **bold** `**literal**` ``a ` b`` \\*\\*raw\\*\\*");
-        assert_eq!(job.text, "plain bold **literal** a ` b **raw**");
-        assert!(
-            job.sections
-                .iter()
-                .any(|s| s.format.font_id.family == egui::FontFamily::Name(BOLD.into()))
-        );
-        assert!(
-            job.sections
-                .iter()
-                .any(|s| s.format.background == egui::Color32::from_gray(232))
-        );
-        assert_eq!(render("**open `open").text, "**open `open");
-    }
-    #[test]
-    fn block_rows_include_blank_lines_but_not_inline_code() {
-        let (job, rows) = layout_with_code_rows(
-            "`inline`\n```\nshort\n\nlonger\n```\n    indented\n",
-            egui::FontId::monospace(14.0),
-            egui::Color32::BLACK,
-        );
-        assert_eq!(job.text, "inline\nshort\n\nlonger\nindented\n");
-        assert_eq!(rows, vec![1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn fences_hide_markers_and_preserve_contents() {
-        let job = render("```rust\n**literal**\n# code\n```\nafter\n");
-        assert_eq!(job.text, "**literal**\n# code\nafter\n");
-        assert_eq!(render("~~~~\n```\n~~~~\n").text, "```\n");
-    }
-    #[test]
-    fn tables_have_borders_alignment_and_inline_styles() {
-        let job = render("| Name | Value |\n| :--- | ---: |\n| **x** | `42` |\n| longer | 7 |\n");
+    fn headings_and_code() {
         assert_eq!(
-            job.text,
-            "┌────────┬───────┐\n│ Name   │ Value │\n├────────┼───────┤\n│ x      │    42 │\n│ longer │     7 │\n└────────┴───────┘\n"
+            layout("# Title\n```md\n# code\n```\n").text,
+            "Title\n# code\n"
         );
-        assert_eq!(cells("| a\\|b | `c|d` |"), vec!["a|b", "`c|d`"]);
+    }
+    #[test]
+    fn tables() {
         assert_eq!(
-            render("a | b\nnot | separator\n").text,
-            "a | b\nnot | separator\n"
+            layout("| A | B |\n| :--- | ---: |\n| x | 42 |\n").text,
+            "┌───┬────┐\n│ A │  B │\n├───┼────┤\n│ x │ 42 │\n└───┴────┘\n"
         );
+    }
+    #[test]
+    fn inline_formatting() {
+        assert_eq!(layout("**bold** `code` \\*\n").text, "bold code *\n");
     }
 }

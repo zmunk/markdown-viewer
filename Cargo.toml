@@ -4,7 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "clipboard"] }
-notify = "8.2"
-fontdb = "0.23"
 unicode-width = "0.2"
+gpui = { version = "0.2.2", default-features = false, features = ["x11", "font-kit"] }
+notify = "8.2.2"
+
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }
+
+[target."cfg(windows)".build-dependencies]
+embed-manifest = "1.5.1"
