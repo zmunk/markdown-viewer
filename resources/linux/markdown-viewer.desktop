@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Markdown Viewer
+Exec=markdown-viewer %f
+Icon=markdown-viewer
+StartupWMClass=markdown-viewer
+MimeType=text/markdown;
+Categories=Utility;Viewer;
+NoDisplay=true

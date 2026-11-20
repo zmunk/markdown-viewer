@@ -1,13 +1,16 @@
 use std::{
+    ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
 
 use gpui::{
-    App, AppContext, Application, ClipboardItem, Context, FocusHandle, InteractiveElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, StyledText, Window, WindowOptions, div, point, px, rgb,
+    App, AppContext, Application, ClipboardItem, Context, FocusHandle, FontWeight, HighlightStyle,
+    InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
+    Pixels, Point, Render, ScrollHandle, StatefulInteractiveElement, Styled, StyledText,
+    TextLayout, Window, WindowOptions, div, point, px, rgb,
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -15,6 +18,8 @@ mod markdown;
 
 const RELOAD_DELAY: Duration = Duration::from_millis(150);
 const LINE_HEIGHT: f32 = 21.0;
+const DOCUMENT_PADDING: f32 = 20.0;
+const MINIMAP_WIDTH: f32 = 80.0;
 
 struct MarkdownViewer {
     path: Option<PathBuf>,
@@ -31,6 +36,7 @@ struct MarkdownViewer {
     selection_anchor: Option<usize>,
     dragging_minimap: bool,
     minimap_grab: f32,
+    minimap_metrics: (f32, f32, f32),
 }
 
 fn display_path(path: &Path) -> String {
@@ -76,6 +82,7 @@ impl MarkdownViewer {
             selection_anchor: None,
             dragging_minimap: false,
             minimap_grab: 0.0,
+            minimap_metrics: (0.0, 0.0, 0.0),
         };
         viewer.open(path);
         // The watcher callback only sends events; GPUI is updated on its own thread.
@@ -138,6 +145,7 @@ impl MarkdownViewer {
             Ok(text) => {
                 self.document = markdown::layout(&text);
                 self.selection = None;
+                self.selection_anchor = None;
                 self.error = None;
             }
             Err(error) => self.error = Some(format!("Cannot read {}: {error}", path.display())),
@@ -178,6 +186,11 @@ impl MarkdownViewer {
             self.reload();
             changed = true;
         }
+        let metrics = self.scroll_metrics();
+        if self.minimap_enabled && metrics != self.minimap_metrics {
+            self.minimap_metrics = metrics;
+            changed = true;
+        }
         if changed {
             cx.notify();
         }
@@ -199,91 +212,176 @@ impl MarkdownViewer {
         }
     }
 
-    fn select_position(&mut self, position: gpui::Point<gpui::Pixels>, extend: bool) {
-        let bounds = self.scroll.bounds();
-        let offset = self.scroll.offset();
-        let x = ((f32::from(position.x - bounds.origin.x - offset.x)) / 8.4).max(0.0) as usize;
-        let y =
-            ((f32::from(position.y - bounds.origin.y - offset.y)) / LINE_HEIGHT).max(0.0) as usize;
-        let mut index = 0;
-        for line in self.document.text.split_inclusive('\n').take(y) {
-            index += line.len();
-        }
-        if let Some(line) = self.document.text.get(index..) {
-            let line = line.split('\n').next().unwrap_or("");
-            index += line
-                .char_indices()
-                .nth(x)
-                .map_or(line.len(), |(byte, _)| byte);
-        }
+    fn select_position(&mut self, layouts: &[TextLayout], position: Point<Pixels>, extend: bool) {
+        let row = layouts.partition_point(|layout| layout.bounds().bottom() <= position.y);
+        let index = match (layouts.get(row), self.document.lines.get(row)) {
+            (Some(layout), Some(line)) => {
+                let index = layout
+                    .index_for_position(position)
+                    .unwrap_or_else(|index| index);
+                line.range.start + index.min(line.range.len())
+            }
+            _ => self.document.text.len(),
+        };
         if !extend {
             self.selection_anchor = Some(index);
         }
-        self.selection = Some((self.selection_anchor.unwrap_or(index), index));
+        if let Some(anchor) = self.selection_anchor {
+            self.selection = Some((anchor, index));
+        }
+    }
+
+    fn scroll_metrics(&self) -> (f32, f32, f32) {
+        (
+            f32::from(self.scroll.bounds().size.height).max(1.0),
+            f32::from(self.scroll.max_offset().height),
+            -f32::from(self.scroll.offset().y),
+        )
     }
 
     fn scroll_minimap(&mut self, y: f32) {
-        let bounds = self.scroll.bounds();
-        let height = f32::from(bounds.size.height).max(1.0);
-        let content = (self.document.lines.len().max(1) as f32 * LINE_HEIGHT).max(height);
-        let max_offset = content - height;
-        let thumb = (height * height / content).clamp(12.0_f32.min(height), height);
-        let travel = (height - thumb).max(1.0);
-        let fraction =
-            ((y - f32::from(bounds.origin.y) - self.minimap_grab) / travel).clamp(0.0, 1.0);
-        let offset = self.scroll.offset();
+        let (height, max_offset, _) = self.scroll_metrics();
+        let travel = (height - thumb_height(height, max_offset)).max(1.0);
+        let top = f32::from(self.scroll.bounds().origin.y);
+        let fraction = ((y - top - self.minimap_grab) / travel).clamp(0.0, 1.0);
         self.scroll
-            .set_offset(point(offset.x, px(-fraction * max_offset)));
+            .set_offset(point(px(0.0), px(-fraction * max_offset)));
     }
+}
+
+fn thumb_height(height: f32, max_offset: f32) -> f32 {
+    (height * height / (height + max_offset)).clamp(12.0_f32.min(height), height)
+}
+
+// Keep syntax colors and weights while replacing the background inside the selection.
+fn line_highlights(
+    range: &Range<usize>,
+    highlights: &[(Range<usize>, HighlightStyle)],
+    selection: &Range<usize>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut runs = Vec::new();
+    let mut push = |start: usize, end: usize, style: Option<HighlightStyle>| {
+        let local = |index| index - range.start;
+        let lo = start.max(selection.start);
+        let hi = end.min(selection.end);
+        if lo < hi {
+            let mut selected = style.unwrap_or_default();
+            selected.background_color = Some(rgb(0xb8d6ff).into());
+            if let Some(style) = style.filter(|_| start < lo) {
+                runs.push((local(start)..local(lo), style));
+            }
+            runs.push((local(lo)..local(hi), selected));
+            if let Some(style) = style.filter(|_| hi < end) {
+                runs.push((local(hi)..local(end), style));
+            }
+        } else if let Some(style) = style.filter(|_| start < end) {
+            runs.push((local(start)..local(end), style));
+        }
+    };
+    let mut cursor = range.start;
+    let first = highlights.partition_point(|(highlight, _)| highlight.end <= cursor);
+    for (highlight, style) in &highlights[first..] {
+        if highlight.start >= range.end {
+            break;
+        }
+        let start = highlight.start.max(range.start);
+        let end = highlight.end.min(range.end);
+        push(cursor, start, None);
+        push(start, end, Some(*style));
+        cursor = end;
+    }
+    push(cursor, range.end, None);
+    runs
 }
 
 impl Render for MarkdownViewer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        let highlights = self.document.highlights.clone();
-        let text = StyledText::new(self.document.text.clone()).with_highlights(highlights);
-        let scroll = self.scroll.clone();
+        let selection = self.selection.map_or(0..0, |(a, b)| a.min(b)..a.max(b));
+        let mut layouts = Vec::with_capacity(self.document.lines.len());
+        let mut rows = div().w_full().flex().flex_col().px(px(DOCUMENT_PADDING));
+        for line in &self.document.lines {
+            let source = &self.document.text[line.range.clone()];
+            let (source, range) = if source.is_empty() {
+                // Give blank lines a line box and a visible selection when their newline is selected.
+                (" ", line.range.start..line.range.start + 1)
+            } else {
+                (source, line.range.clone())
+            };
+            let highlights = line_highlights(&range, &self.document.highlights, &selection);
+            let text = StyledText::new(source.to_owned()).with_highlights(highlights);
+            layouts.push(text.layout().clone());
+            let mut row = div().w_full();
+            match line.kind {
+                markdown::LineKind::Heading(level) => {
+                    let size = [30.0, 26.0, 22.0, 19.0, 17.0, 15.0][level - 1];
+                    row = row
+                        .text_size(px(size))
+                        .line_height(px(size + 8.0))
+                        .font_weight(FontWeight::BOLD);
+                }
+                markdown::LineKind::Code => row = row.bg(rgb(0xe8e8e8)),
+                markdown::LineKind::Text => {}
+            }
+            rows = rows.child(row.child(text));
+        }
+        let drag_layouts = Rc::new(layouts);
+        let click_layouts = drag_layouts.clone();
         let focus = self.focus.clone();
-        let show_minimap = self.minimap_enabled
-            && self.document.lines.len() as f32 * LINE_HEIGHT
-                > f32::from(scroll.bounds().size.height).max(1.0);
-        let mut body = div().flex().flex_row().flex_1().overflow_hidden();
+        let (height, max_offset, offset) = self.scroll_metrics();
+        let show_minimap = self.minimap_enabled && max_offset > 0.0;
+        let mut body = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_hidden();
         let contents = div()
             .id("document-scroll")
             .flex_1()
+            .min_w(px(0.0))
             .h_full()
-            .overflow_scroll()
-            .track_scroll(&scroll)
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .bg(rgb(0xffffff))
             .font_family("monospace")
             .text_size(px(14.0))
             .line_height(px(LINE_HEIGHT))
-            .whitespace_nowrap()
+            .whitespace_normal()
+            .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
+                cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
                     viewer.focus.focus(window);
-                    viewer.select_position(event.position, false);
+                    viewer.select_position(&click_layouts, event.position, false);
                     cx.notify();
                 }),
             )
-            .on_mouse_move(cx.listener(|viewer, event: &MouseMoveEvent, _window, cx| {
-                if event.dragging() {
-                    viewer.select_position(event.position, true);
-                    cx.notify();
-                }
-            }))
-            .child(text);
+            .on_mouse_move(
+                cx.listener(move |viewer, event: &MouseMoveEvent, _window, cx| {
+                    if event.dragging() && viewer.selection_anchor.is_some() {
+                        viewer.select_position(&drag_layouts, event.position, true);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|viewer, _, _, _| viewer.selection_anchor = None),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|viewer, _, _, _| viewer.selection_anchor = None),
+            )
+            .child(rows);
         body = body.child(contents);
         if show_minimap {
-            let height = f32::from(scroll.bounds().size.height).max(1.0);
-            let content = (self.document.lines.len().max(1) as f32 * LINE_HEIGHT).max(height);
-            let thumb_height = (height * height / content).clamp(12.0_f32.min(height), height);
-            let thumb_top = (-f32::from(scroll.offset().y) / (content - height).max(1.0))
-                * (height - thumb_height);
+            let thumb_height = thumb_height(height, max_offset);
+            let thumb_top = (offset / max_offset).clamp(0.0, 1.0) * (height - thumb_height);
             let mut map = div()
                 .id("minimap")
                 .relative()
-                .w(px(80.0))
+                .w(px(MINIMAP_WIDTH))
+                .flex_shrink_0()
                 .h_full()
                 .flex()
                 .flex_col()
@@ -293,17 +391,12 @@ impl Render for MarkdownViewer {
                     cx.listener(move |viewer, event: &MouseDownEvent, _window, cx| {
                         viewer.dragging_minimap = true;
                         let top = f32::from(viewer.scroll.bounds().origin.y);
-                        let offset = -f32::from(viewer.scroll.offset().y);
-                        let content =
-                            (viewer.document.lines.len().max(1) as f32 * LINE_HEIGHT).max(height);
-                        let thumb = (height * height / content).clamp(12.0_f32.min(height), height);
-                        let thumb_top = offset / (content - height).max(1.0) * (height - thumb);
                         let relative = f32::from(event.position.y) - top;
                         viewer.minimap_grab =
-                            if relative >= thumb_top && relative <= thumb_top + thumb {
+                            if relative >= thumb_top && relative <= thumb_top + thumb_height {
                                 relative - thumb_top
                             } else {
-                                thumb / 2.0
+                                thumb_height / 2.0
                             };
                         viewer.scroll_minimap(f32::from(event.position.y));
                         cx.notify();
@@ -320,17 +413,22 @@ impl Render for MarkdownViewer {
                     cx.listener(|viewer, _, _, _| {
                         viewer.dragging_minimap = false;
                     }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|viewer, _, _, _| viewer.dragging_minimap = false),
                 );
-            let row_fraction = (height / content).min(1.0);
+            let row_height = height / self.document.lines.len().max(1) as f32;
             for (index, line) in self.document.lines.iter().enumerate() {
-                if line.is_empty() {
+                if line.range.is_empty() {
                     continue;
                 }
-                let bar_width = (line.chars().count() as f32 * 0.85).clamp(2.0, 80.0);
+                let len = self.document.text[line.range.clone()].chars().count();
+                let bar_width = (len as f32 * 0.85).clamp(2.0, MINIMAP_WIDTH);
                 map = map.child(
                     div()
                         .absolute()
-                        .top(px(index as f32 * LINE_HEIGHT * row_fraction))
+                        .top(px(index as f32 * row_height))
                         .left(px(0.0))
                         .w(px(bar_width))
                         .h(px(2.0))
@@ -342,7 +440,7 @@ impl Render for MarkdownViewer {
                     .absolute()
                     .top(px(thumb_top))
                     .left(px(0.0))
-                    .w(px(80.0))
+                    .w(px(MINIMAP_WIDTH))
                     .h(px(thumb_height))
                     .bg(gpui::rgba(0x466eaa55)),
             );
@@ -399,9 +497,18 @@ fn main() {
     };
     Application::new().run(move |cx: &mut App| {
         if let Err(error) = cx.open_window(WindowOptions::default(), |window, cx| {
-            window.set_window_title("Markdown Viewer");
+            let fallback_title = display_path(&path);
             let view = cx.new(|cx| MarkdownViewer::new(path, cx));
-            view.read(cx).focus.focus(window);
+            let viewer = view.read(cx);
+            let title = viewer
+                .path
+                .as_deref()
+                .map(display_path)
+                .unwrap_or(fallback_title);
+            window.set_window_title(&title);
+            #[cfg(target_os = "linux")]
+            window.set_app_id("markdown-viewer");
+            viewer.focus.focus(window);
             view
         }) {
             eprintln!("Cannot open window: {error}");
@@ -413,6 +520,30 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_merges_with_inline_styles() {
+        let bold = HighlightStyle {
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        };
+        let runs = line_highlights(&(5..12), &[(7..10, bold)], &(6..9));
+        let summary: Vec<_> = runs
+            .iter()
+            .map(|(range, style)| {
+                (
+                    range.clone(),
+                    style.font_weight.is_some(),
+                    style.background_color.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![(1..2, false, true), (2..4, true, true), (4..5, true, false)]
+        );
+    }
+
     #[test]
     fn formats_wsl_paths() {
         assert_eq!(

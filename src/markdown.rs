@@ -6,7 +6,21 @@ use unicode_width::UnicodeWidthStr;
 pub struct Document {
     pub text: String,
     pub highlights: Vec<(Range<usize>, HighlightStyle)>,
-    pub lines: Vec<String>,
+    pub lines: Vec<Line>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub range: Range<usize>,
+    pub kind: LineKind,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LineKind {
+    #[default]
+    Text,
+    Heading(usize),
+    Code,
 }
 
 struct Builder {
@@ -222,6 +236,7 @@ pub fn layout(text: &str) -> Document {
     };
     let lines: Vec<_> = text.split_inclusive('\n').collect();
     let mut fence: Option<(u8, usize)> = None;
+    let mut line_kinds = Vec::new();
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
@@ -238,9 +253,8 @@ pub fn layout(text: &str) -> Document {
             {
                 fence = None;
             } else {
-                let mut style = HighlightStyle::default();
-                style.background_color = Some(rgb(0xe8e8e8).into());
-                builder.push(line, style);
+                line_kinds.push((builder.document.text.len(), LineKind::Code));
+                builder.plain(line);
             }
             continue;
         }
@@ -271,6 +285,7 @@ pub fn layout(text: &str) -> Document {
             }
         }
         if let Some(level) = heading_level(line) {
+            line_kinds.push((builder.document.text.len(), LineKind::Heading(level)));
             let body = trimmed[level..].trim_start_matches([' ', '\t']);
             let content = body.trim_end_matches(['\r', '\n']);
             let ending = &body[content.len()..];
@@ -284,14 +299,32 @@ pub fn layout(text: &str) -> Document {
             builder.inline(content, false);
             builder.plain(ending);
         } else if let Some(code) = line.strip_prefix("    ") {
-            let mut style = HighlightStyle::default();
-            style.background_color = Some(rgb(0xe8e8e8).into());
-            builder.push(code, style);
+            line_kinds.push((builder.document.text.len(), LineKind::Code));
+            builder.plain(code);
         } else {
             builder.inline(line, false);
         }
     }
-    builder.document.lines = builder.document.text.lines().map(str::to_owned).collect();
+    let mut offset = 0;
+    let mut kinds = line_kinds.into_iter().peekable();
+    builder.document.lines = builder
+        .document
+        .text
+        .split_inclusive('\n')
+        .map(|text| {
+            let content = text
+                .strip_suffix('\n')
+                .map_or(text, |line| line.strip_suffix('\r').unwrap_or(line));
+            let line = Line {
+                range: offset..offset + content.len(),
+                kind: kinds
+                    .next_if(|(start, _)| *start == offset)
+                    .map_or(LineKind::Text, |(_, kind)| kind),
+            };
+            offset += text.len();
+            line
+        })
+        .collect();
     builder.document
 }
 
@@ -300,9 +333,22 @@ mod tests {
     use super::*;
     #[test]
     fn headings_and_code() {
+        let document = layout("# Title\r\n```md\n# code\n\n```\n    indented\nplain");
+        assert_eq!(document.text, "Title\r\n# code\n\nindented\nplain");
+        let lines: Vec<_> = document
+            .lines
+            .iter()
+            .map(|line| (&document.text[line.range.clone()], line.kind))
+            .collect();
         assert_eq!(
-            layout("# Title\n```md\n# code\n```\n").text,
-            "Title\n# code\n"
+            lines,
+            vec![
+                ("Title", LineKind::Heading(1)),
+                ("# code", LineKind::Code),
+                ("", LineKind::Code),
+                ("indented", LineKind::Code),
+                ("plain", LineKind::Text),
+            ]
         );
     }
     #[test]
