@@ -969,7 +969,7 @@ fn main() {
             #[cfg(target_os = "linux")]
             {
                 window.set_app_id("markdown-viewer");
-                linux_chrome::force_undecorated(&title);
+                linux_chrome::force_window_chrome(&title);
             }
             viewer.focus.focus(window);
             #[cfg(target_os = "windows")]

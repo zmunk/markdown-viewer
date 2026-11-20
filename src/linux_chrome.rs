@@ -1,9 +1,9 @@
 use std::{path::Path, time::Duration};
 
 use gpui::{
-    AppContext, Context, CursorStyle, Div, InteractiveElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement, ResizeEdge, Stateful, StatefulInteractiveElement, Styled,
-    Window, div, px, rgb,
+    AppContext, Context, CursorStyle, Div, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement, ResizeEdge, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 use x11rb::{
     connection::Connection,
@@ -14,26 +14,33 @@ use x11rb::{
 
 use crate::{ControlTooltip, MarkdownViewer, display_path};
 
+include!(concat!(env!("OUT_DIR"), "/net_wm_icon.rs"));
+
 const TITLE_HEIGHT: f32 = 28.0;
 const RESIZE_WIDTH: f32 = 4.0;
 
 /// How long we're willing to retry finding our own window in the X11
-/// window tree before giving up (see `force_undecorated`).
+/// window tree before giving up (see `force_window_chrome`).
 const FIND_WINDOW_TIMEOUT: Duration = Duration::from_millis(1000);
 const FIND_WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-/// Force the window manager to stop drawing its own title bar.
+/// Force the window manager to stop drawing its own title bar, and set our
+/// taskbar/alt-tab icon.
 ///
-/// `window.request_decorations(WindowDecorations::Client)` is not reliable
-/// here: GPUI's X11 backend only honors client-side decorations when the
-/// compositor also advertises the GTK `_GTK_FRAME_EXTENTS` hint (see
-/// `check_gtk_frame_extents_supported` in gpui's x11 client). WSLg's bundled
-/// Weston XWM never advertises that atom, so GPUI silently falls back to
-/// server-side decorations and `window.window_decorations()` always reports
-/// `Decorations::Server`, even though Weston (and essentially every other X11
-/// window manager) still honors the much older `_MOTIF_WM_HINTS` property.
+/// Decorations: `window.request_decorations(WindowDecorations::Client)` is
+/// not reliable here: GPUI's X11 backend only honors client-side
+/// decorations when the compositor also advertises the GTK
+/// `_GTK_FRAME_EXTENTS` hint (see `check_gtk_frame_extents_supported` in
+/// gpui's x11 client). WSLg's bundled Weston XWM never advertises that
+/// atom, so GPUI silently falls back to server-side decorations and
+/// `window.window_decorations()` always reports `Decorations::Server`, even
+/// though Weston (and essentially every other X11 window manager) still
+/// honors the much older `_MOTIF_WM_HINTS` property.
 ///
-/// We'd normally set that property over GPUI's own XCB connection via
+/// Icon: GPUI 0.2.2 never sets `_NET_WM_ICON` on Linux at all, so without
+/// this the taskbar/alt-tab switcher shows a generic fallback icon.
+///
+/// We'd normally set both of these over GPUI's own XCB connection via
 /// `raw-window-handle`, but gpui 0.2.2's `X11Window` leaves
 /// `HasWindowHandle`/`HasDisplayHandle` as `unimplemented!()` stubs. Instead,
 /// we open a second, independent XCB connection and locate our own
@@ -43,23 +50,23 @@ const FIND_WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// our `MapRequest` yet when this runs, we retry briefly until our window
 /// appears.
 ///
-/// Setting the hint alone is not enough: Weston's XWM only re-reads window
-/// properties and redraws its decoration frame when it notices a
-/// `WM_NAME`/`_NET_WM_NAME` change, so we also re-send the window title as a
-/// nudge. That nudge, and the hint change it depends on, must happen on this
-/// *same* connection and in this order: the X server applies requests from
-/// one connection strictly in the order they were sent, so by the time the
-/// title change reaches Weston, our Motif hint change is guaranteed to have
-/// already landed. Doing the nudge over GPUI's own (separate) connection
-/// instead would race it, since nothing orders two independent connections'
-/// requests relative to each other.
-pub(super) fn force_undecorated(title: &str) {
-    if let Err(error) = try_force_undecorated(title) {
-        eprintln!("linux_chrome: failed to clear window decorations: {error}");
+/// Setting the decoration hint alone is not enough: Weston's XWM only
+/// re-reads window properties and redraws its decoration frame when it
+/// notices a `WM_NAME`/`_NET_WM_NAME` change, so we also re-send the window
+/// title as a nudge. That nudge, and the hint change it depends on, must
+/// happen on this *same* connection and in this order: the X server applies
+/// requests from one connection strictly in the order they were sent, so by
+/// the time the title change reaches Weston, our Motif hint change is
+/// guaranteed to have already landed. Doing the nudge over GPUI's own
+/// (separate) connection instead would race it, since nothing orders two
+/// independent connections' requests relative to each other.
+pub(super) fn force_window_chrome(title: &str) {
+    if let Err(error) = try_force_window_chrome(title) {
+        eprintln!("linux_chrome: failed to set window decorations/icon: {error}");
     }
 }
 
-fn try_force_undecorated(title: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn try_force_window_chrome(title: &str) -> Result<(), Box<dyn std::error::Error>> {
     let (conn, screen_num) = XCBConnection::connect(None)?;
     let root = conn.setup().roots[screen_num].root;
     let pid = std::process::id();
@@ -68,6 +75,7 @@ fn try_force_undecorated(title: &str) -> Result<(), Box<dyn std::error::Error>> 
     let motif_hints = conn.intern_atom(false, b"_MOTIF_WM_HINTS")?.reply()?.atom;
     let net_wm_name = conn.intern_atom(false, b"_NET_WM_NAME")?.reply()?.atom;
     let utf8_string = conn.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
+    let net_wm_icon = conn.intern_atom(false, b"_NET_WM_ICON")?.reply()?.atom;
 
     let deadline = std::time::Instant::now() + FIND_WINDOW_TIMEOUT;
     let window_id = loop {
@@ -79,6 +87,15 @@ fn try_force_undecorated(title: &str) -> Result<(), Box<dyn std::error::Error>> 
         }
         std::thread::sleep(FIND_WINDOW_POLL_INTERVAL);
     };
+
+    conn.change_property32(
+        xproto::PropMode::REPLACE,
+        window_id,
+        net_wm_icon,
+        xproto::AtomEnum::CARDINAL,
+        NET_WM_ICON,
+    )?
+    .check()?;
 
     // Layout per Motif's `MwmHints`: [flags, functions, decorations, input_mode, status].
     // `1 << 1` is `MWM_HINTS_DECORATIONS`; `decorations: 0` requests no frame at all.
@@ -93,7 +110,7 @@ fn try_force_undecorated(title: &str) -> Result<(), Box<dyn std::error::Error>> 
     .check()?;
 
     // Re-send the title on this same connection, strictly after the hint
-    // change above, as the nudge described in `force_undecorated`'s doc
+    // change above, as the nudge described in `force_window_chrome`'s doc
     // comment.
     conn.change_property8(
         xproto::PropMode::REPLACE,
@@ -242,22 +259,62 @@ fn title_bar(title: String, window: &Window, cx: &mut Context<MarkdownViewer>) -
         }));
     }
     if controls.maximize {
-        let (label, icon) = if window.is_maximized() {
-            ("Restore", "❐")
+        let (label, maximized) = if window.is_maximized() {
+            ("Restore", true)
         } else {
-            ("Maximize", "□")
+            ("Maximize", false)
         };
-        bar = bar.child(button("maximize", label, icon, |window| {
-            window.zoom_window()
-        }));
+        bar = bar.child(button(
+            "maximize",
+            label,
+            maximize_icon(maximized),
+            |window| window.zoom_window(),
+        ));
     }
     bar.child(button("close", "Close", "×", Window::remove_window))
+}
+
+/// Draws the maximize/restore glyph as simple bordered squares, rather than
+/// relying on a Unicode character: the available square-ish glyphs (`□`,
+/// `❐`, ...) render with a noticeably different weight/size than the plain
+/// `−` and `×` text glyphs used for minimize/close in most fonts, so a
+/// drawn icon keeps all three visually consistent.
+fn maximize_icon(maximized: bool) -> impl IntoElement {
+    const SIZE: f32 = 9.0;
+    const OFFSET: f32 = 3.0;
+    let stroke = rgb(0x364251);
+    if maximized {
+        div()
+            .relative()
+            .size(px(SIZE + OFFSET))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .right(px(0.0))
+                    .size(px(SIZE))
+                    .border_1()
+                    .border_color(stroke),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(0.0))
+                    .left(px(0.0))
+                    .size(px(SIZE))
+                    .bg(rgb(0xf5f6f7))
+                    .border_1()
+                    .border_color(stroke),
+            )
+    } else {
+        div().size(px(SIZE)).border_1().border_color(stroke)
+    }
 }
 
 fn button(
     id: &'static str,
     label: &'static str,
-    icon: &'static str,
+    icon: impl IntoElement,
     action: impl Fn(&mut Window) + 'static,
 ) -> Stateful<Div> {
     div()
@@ -276,7 +333,7 @@ fn button(
 }
 
 /// Edge/corner resize grips. We no longer have a reliable `Tiling` state
-/// (see `force_undecorated`'s doc comment: GPUI believes decorations are
+/// (see `force_window_chrome`'s doc comment: GPUI believes decorations are
 /// server-side, so `window.window_decorations()` never yields
 /// `Decorations::Client`), so all edges are always shown except while
 /// maximized (handled by the caller).
