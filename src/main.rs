@@ -14,6 +14,8 @@ use gpui::{
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
+#[cfg(target_os = "linux")]
+mod linux_chrome;
 mod markdown;
 #[cfg(target_os = "windows")]
 mod window_menu;
@@ -140,6 +142,8 @@ struct MarkdownViewer {
     font: FontChoice,
     installed_fonts: InstalledFonts,
     font_menu_open: bool,
+    #[cfg(target_os = "linux")]
+    title_drag_origin: Option<Point<Pixels>>,
     #[cfg(target_os = "windows")]
     native_menu_test: bool,
     #[cfg(target_os = "windows")]
@@ -295,6 +299,8 @@ impl MarkdownViewer {
             font: installed_fonts.startup_font(),
             installed_fonts,
             font_menu_open: false,
+            #[cfg(target_os = "linux")]
+            title_drag_origin: None,
             #[cfg(target_os = "windows")]
             native_menu_test: window_menu::test_enabled(),
             #[cfg(target_os = "windows")]
@@ -911,7 +917,7 @@ impl Render for MarkdownViewer {
             );
         }
         let font_button_open = self.font_menu_open;
-        viewer.child(
+        let viewer = viewer.child(
             floating_button(
                 "font-toggle",
                 FONT_BUTTON_RIGHT,
@@ -926,7 +932,10 @@ impl Render for MarkdownViewer {
             .text_size(px(13.0))
             .font_weight(FontWeight::BOLD)
             .child("Aa"),
-        )
+        );
+        #[cfg(target_os = "linux")]
+        let viewer = linux_chrome::wrap(viewer, self.path.as_deref(), window, cx);
+        viewer
     }
 }
 
@@ -946,7 +955,8 @@ fn main() {
             cx.on_action(|_: &Quit, cx| cx.quit());
             set_view_menu(cx, true);
         }
-        if let Err(error) = cx.open_window(WindowOptions::default(), |window, cx| {
+        let options = WindowOptions::default();
+        if let Err(error) = cx.open_window(options, |window, cx| {
             let fallback_title = display_path(&path);
             let view = cx.new(|cx| MarkdownViewer::new(path, installed_fonts, cx));
             let viewer = view.read(cx);
@@ -957,7 +967,10 @@ fn main() {
                 .unwrap_or(fallback_title);
             window.set_window_title(&title);
             #[cfg(target_os = "linux")]
-            window.set_app_id("markdown-viewer");
+            {
+                window.set_app_id("markdown-viewer");
+                linux_chrome::force_undecorated(&title);
+            }
             viewer.focus.focus(window);
             #[cfg(target_os = "windows")]
             if viewer.native_menu_test {
