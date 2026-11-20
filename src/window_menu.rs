@@ -23,6 +23,7 @@ const ATTACH_MENU: u32 = WM_APP + 101;
 
 pub enum Event {
     ToggleMinimap,
+    Attached,
     Layout(&'static str),
     Diagnostic(&'static str, io::Result<()>),
 }
@@ -78,7 +79,7 @@ pub fn install(window: &Window, minimap_enabled: bool) -> io::Result<Receiver<Ev
 
 pub fn update_check(window: &Window, enabled: bool) -> io::Result<()> {
     let hwnd = hwnd(window)?;
-    unsafe { check_popup(view_menu(hwnd), enabled) }
+    unsafe { check_item(view_menu(hwnd), MINIMAP, enabled) }
 }
 
 pub fn log_layout(window: &Window, stage: &str) {
@@ -113,7 +114,7 @@ pub fn log_layout(window: &Window, stage: &str) {
 }
 
 unsafe fn attach(hwnd: HWND, enabled: bool) -> io::Result<()> {
-    let view_label: Vec<_> = "&View\0".encode_utf16().collect();
+    let view_label: Vec<_> = "&Font\0".encode_utf16().collect();
     let item_label: Vec<_> = "&Minimap\0".encode_utf16().collect();
     unsafe {
         if !GetMenu(hwnd).is_null() {
@@ -160,13 +161,15 @@ unsafe fn view_menu(hwnd: HWND) -> HMENU {
     }
 }
 
-unsafe fn check_popup(popup: HMENU, enabled: bool) -> io::Result<()> {
+unsafe fn check_item(popup: HMENU, item: usize, checked: bool) -> io::Result<()> {
     if popup.is_null() {
-        return Err(io::Error::other("View popup unavailable"));
+        return Err(io::Error::other("Font popup unavailable"));
     }
-    let flags = MF_BYCOMMAND | if enabled { MF_CHECKED } else { MF_UNCHECKED };
-    if unsafe { CheckMenuItem(popup, MINIMAP as u32, flags) } == u32::MAX {
-        return Err(io::Error::other("CheckMenuItem could not find Minimap"));
+    let flags = MF_BYCOMMAND | if checked { MF_CHECKED } else { MF_UNCHECKED };
+    if unsafe { CheckMenuItem(popup, item as u32, flags) } == u32::MAX {
+        return Err(io::Error::other(format!(
+            "CheckMenuItem could not find item {item}"
+        )));
     }
     Ok(())
 }
@@ -198,6 +201,9 @@ unsafe extern "system" fn menu_proc(
                         Err(io::Error::last_os_error())
                     };
                     let _ = events.try_send(Event::Diagnostic("DrawMenuBar", result));
+                }
+                if attached {
+                    let _ = events.try_send(Event::Attached);
                 }
                 let _ = events.try_send(Event::Layout("after attachment attempt"));
                 return 0;

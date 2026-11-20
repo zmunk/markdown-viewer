@@ -18,6 +18,82 @@ mod markdown;
 #[cfg(target_os = "windows")]
 mod window_menu;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FontChoice {
+    Monospace,
+    JetBrainsMono,
+    IbmPlexSans,
+    Libron,
+}
+
+impl FontChoice {
+    const ALL: [Self; 4] = [
+        Self::Monospace,
+        Self::JetBrainsMono,
+        Self::IbmPlexSans,
+        Self::Libron,
+    ];
+
+    fn family(self) -> &'static str {
+        match self {
+            Self::Monospace => "monospace",
+            Self::JetBrainsMono => "JetBrains Mono",
+            Self::IbmPlexSans => "IBM Plex Sans",
+            Self::Libron => "Libron H",
+        }
+    }
+
+    fn menu_label(self, active: Self, installed_fonts: InstalledFonts) -> String {
+        let label = if self == Self::Monospace {
+            "Monospace"
+        } else {
+            self.family()
+        };
+        if self == active {
+            format!("✓ {label}")
+        } else if !installed_fonts.contains(self) {
+            format!("{label} (not installed)")
+        } else {
+            label.to_owned()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InstalledFonts([bool; FontChoice::ALL.len()]);
+
+impl InstalledFonts {
+    fn from_names(names: &[String]) -> Self {
+        Self(FontChoice::ALL.map(|font| {
+            font == FontChoice::Monospace
+                || names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(font.family()))
+        }))
+    }
+
+    fn contains(self, font: FontChoice) -> bool {
+        self.0[font as usize]
+    }
+
+    fn startup_font(self) -> FontChoice {
+        if self.contains(FontChoice::IbmPlexSans) {
+            FontChoice::IbmPlexSans
+        } else {
+            FontChoice::Monospace
+        }
+    }
+
+    fn navigate(self, from: FontChoice, backwards: bool) -> FontChoice {
+        let count = FontChoice::ALL.len();
+        let step = if backwards { count - 1 } else { 1 };
+        (1..count)
+            .map(|offset| FontChoice::ALL[(from as usize + offset * step) % count])
+            .find(|&font| self.contains(font))
+            .unwrap_or(from)
+    }
+}
+
 #[cfg(target_os = "macos")]
 gpui::actions!(viewer, [Quit, ToggleMinimap]);
 
@@ -45,6 +121,10 @@ const LINE_HEIGHT: f32 = 21.0;
 const TABLE_ROW_HEIGHT: f32 = 30.0;
 const DOCUMENT_PADDING: f32 = 200.0;
 const MINIMAP_WIDTH: f32 = 80.0;
+const CONTROL_SIZE: f32 = 28.0;
+const CONTROL_INSET: f32 = 10.0;
+const CONTROL_GAP: f32 = 6.0;
+const FONT_BUTTON_RIGHT: f32 = CONTROL_INSET + CONTROL_SIZE + CONTROL_GAP;
 
 struct MarkdownViewer {
     path: Option<PathBuf>,
@@ -57,8 +137,13 @@ struct MarkdownViewer {
     scroll: ScrollHandle,
     focus: FocusHandle,
     minimap_enabled: bool,
+    font: FontChoice,
+    installed_fonts: InstalledFonts,
+    font_menu_open: bool,
     #[cfg(target_os = "windows")]
     native_menu_test: bool,
+    #[cfg(target_os = "windows")]
+    native_menu_attached: bool,
     selection: Option<(usize, usize)>,
     selection_anchor: Option<usize>,
     dragging_minimap: bool,
@@ -66,9 +151,9 @@ struct MarkdownViewer {
     minimap_metrics: (f32, f32, f32),
 }
 
-struct MinimapTooltip(&'static str);
+struct ControlTooltip(&'static str);
 
-impl Render for MinimapTooltip {
+impl Render for ControlTooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
         div()
             .rounded_md()
@@ -79,6 +164,32 @@ impl Render for MinimapTooltip {
             .py_1()
             .child(self.0)
     }
+}
+
+fn floating_button(
+    id: &'static str,
+    right: f32,
+    active: bool,
+    tooltip: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .absolute()
+        .bottom(px(CONTROL_INSET))
+        .right(px(right))
+        .size(px(CONTROL_SIZE))
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(0xd0dae5))
+        .bg(rgb(if active { 0xe8f0fa } else { 0xffffff }))
+        .shadow_sm()
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0xdce9f7)))
+        .tooltip(move |_, cx| cx.new(|_| ControlTooltip(tooltip)).into())
 }
 
 struct TextSegment {
@@ -129,6 +240,11 @@ impl SelectionRow {
 }
 
 fn display_path(path: &Path) -> String {
+    let home = std::env::var_os("HOME");
+    display_path_with_home(path, home.as_deref().map(Path::new))
+}
+
+fn display_path_with_home(path: &Path, home: Option<&Path>) -> String {
     let original = path.to_string_lossy();
     let normalized = original.replace('\\', "/");
     let unc = normalized
@@ -151,11 +267,20 @@ fn display_path(path: &Path) -> String {
             }
         }
     }
+    if let Some(home) = home.filter(|home| home.is_absolute() && home.parent().is_some())
+        && let Ok(relative) = path.strip_prefix(home)
+    {
+        return if relative.as_os_str().is_empty() {
+            "~".to_owned()
+        } else {
+            Path::new("~").join(relative).to_string_lossy().into_owned()
+        };
+    }
     original.into_owned()
 }
 
 impl MarkdownViewer {
-    fn new(path: PathBuf, cx: &mut Context<Self>) -> Self {
+    fn new(path: PathBuf, installed_fonts: InstalledFonts, cx: &mut Context<Self>) -> Self {
         let mut viewer = Self {
             path: None,
             document: markdown::Document::default(),
@@ -167,8 +292,13 @@ impl MarkdownViewer {
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             minimap_enabled: true,
+            font: installed_fonts.startup_font(),
+            installed_fonts,
+            font_menu_open: false,
             #[cfg(target_os = "windows")]
             native_menu_test: window_menu::test_enabled(),
+            #[cfg(target_os = "windows")]
+            native_menu_attached: false,
             selection: None,
             selection_anchor: None,
             dragging_minimap: false,
@@ -257,6 +387,26 @@ impl MarkdownViewer {
         cx.notify();
     }
 
+    fn set_font(&mut self, font: FontChoice, _window: &Window, cx: &mut Context<Self>) {
+        if !self.installed_fonts.contains(font) {
+            return;
+        }
+        self.font = font;
+        self.font_menu_open = false;
+        cx.notify();
+    }
+
+    fn uses_native_menu(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.native_menu_attached
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            cfg!(target_os = "macos")
+        }
+    }
+
     fn process_events(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
         if let Some(events) = &self.events {
@@ -304,7 +454,23 @@ impl MarkdownViewer {
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let command = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
-        if command && key.eq_ignore_ascii_case("a") {
+        if !self.uses_native_menu() && event.keystroke.modifiers.alt && key == "f" {
+            self.toggle_font_menu(cx);
+        } else if self.font_menu_open {
+            let choice = self.font;
+            match key {
+                "escape" => {
+                    self.font_menu_open = false;
+                    cx.notify();
+                }
+                "up" | "down" => {
+                    self.font = self.installed_fonts.navigate(choice, key == "up");
+                    cx.notify();
+                }
+                "enter" => self.set_font(choice, window, cx),
+                _ => {}
+            }
+        } else if command && key.eq_ignore_ascii_case("a") {
             self.selection = Some((0, self.document.text.len()));
             cx.notify();
         } else if command && key.eq_ignore_ascii_case("c") {
@@ -315,6 +481,11 @@ impl MarkdownViewer {
                 }
             }
         }
+    }
+
+    fn toggle_font_menu(&mut self, cx: &mut Context<Self>) {
+        self.font_menu_open = !self.font_menu_open;
+        cx.notify();
     }
 
     fn select_position(&mut self, layouts: &[SelectionRow], position: Point<Pixels>, extend: bool) {
@@ -540,7 +711,7 @@ impl Render for MarkdownViewer {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .bg(rgb(0xffffff))
-            .font_family("monospace")
+            .font_family(self.font.family())
             .text_size(px(14.0))
             .line_height(px(LINE_HEIGHT))
             .whitespace_normal()
@@ -649,9 +820,6 @@ impl Render for MarkdownViewer {
             .flex_col()
             .bg(rgb(0xffffff))
             .text_size(px(12.0));
-        if let Some(path) = &self.path {
-            header = header.child(div().text_color(rgb(0x777777)).child(display_path(path)));
-        }
         for error in [&self.error, &self.watch_error].into_iter().flatten() {
             header = header.child(div().text_color(rgb(0xbb3333)).child(error.clone()));
         }
@@ -669,47 +837,96 @@ impl Render for MarkdownViewer {
             viewer.toggle_minimap(window, cx);
         }));
         let mut viewer = viewer;
-        let (label, icon_color, icon_background, button_background) = if self.minimap_enabled {
-            ("Hide minimap", 0x245b91, 0x7da5cb, 0xe8f0fa)
+        let (label, icon_color, icon_background) = if self.minimap_enabled {
+            ("Hide minimap", 0x245b91, 0x7da5cb)
         } else {
-            ("Show minimap", 0x52647a, 0xdce2ea, 0xffffff)
+            ("Show minimap", 0x52647a, 0xdce2ea)
         };
-        let minimap_button = div()
-            .id("minimap-toggle")
-            .absolute()
-            .bottom(px(10.0))
-            .right(px(10.0))
-            .size(px(28.0))
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(0xd0dae5))
-            .bg(rgb(button_background))
-            .shadow_sm()
-            .cursor_pointer()
-            .hover(|style| style.bg(rgb(0xdce9f7)))
-            .tooltip(move |_, cx| cx.new(|_| MinimapTooltip(label)).into())
+        let minimap_button =
+            floating_button("minimap-toggle", CONTROL_INSET, self.minimap_enabled, label)
+                .on_click(cx.listener(|viewer, _, window, cx| {
+                    viewer.focus.focus(window);
+                    viewer.toggle_minimap(window, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .overflow_hidden()
+                        .w(px(16.0))
+                        .h(px(13.0))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(icon_color))
+                        .child(div().flex_1().bg(rgb(0xffffff)))
+                        .child(div().w(px(4.0)).bg(rgb(icon_background))),
+                );
+        viewer = viewer.child(header).child(body).child(minimap_button);
+        if self.font_menu_open {
+            let selected = self.font;
+            let mut menu = div()
+                .absolute()
+                .bottom(px(FONT_BUTTON_RIGHT))
+                .right(px(FONT_BUTTON_RIGHT))
+                .occlude()
+                .bg(rgb(0xffffff))
+                .border_1()
+                .border_color(rgb(0xd0dae5))
+                .shadow_sm();
+            for choice in FontChoice::ALL {
+                let mut item = div()
+                    .id(choice.family())
+                    .px_2()
+                    .py_1()
+                    .child(choice.menu_label(self.font, self.installed_fonts));
+                if self.installed_fonts.contains(choice) {
+                    if selected == choice {
+                        item = item.bg(rgb(0xe4e8ef));
+                    }
+                    item = item
+                        .hover(|style| style.bg(rgb(0xe4e8ef)))
+                        .on_click(cx.listener(move |viewer, _, window, cx| {
+                            viewer.set_font(choice, window, cx);
+                        }));
+                } else {
+                    item = item.text_color(rgb(0x777777));
+                }
+                menu = menu.child(item);
+            }
+            viewer = viewer.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(
+                        div()
+                            .id("view-menu-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .occlude()
+                            .on_click(cx.listener(|viewer, _, _, cx| {
+                                viewer.font_menu_open = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(menu),
+            );
+        }
+        let font_button_open = self.font_menu_open;
+        viewer.child(
+            floating_button(
+                "font-toggle",
+                FONT_BUTTON_RIGHT,
+                font_button_open,
+                "Choose font",
+            )
             .on_click(cx.listener(|viewer, _, window, cx| {
                 viewer.focus.focus(window);
-                viewer.toggle_minimap(window, cx);
+                viewer.toggle_font_menu(cx);
             }))
-            .child(
-                div()
-                    .flex()
-                    .overflow_hidden()
-                    .w(px(16.0))
-                    .h(px(13.0))
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(icon_color))
-                    .child(div().flex_1().bg(rgb(0xffffff)))
-                    .child(div().w(px(4.0)).bg(rgb(icon_background))),
-            );
-        viewer = viewer.child(header).child(body).child(minimap_button);
-        viewer
+            .text_color(rgb(if font_button_open { 0x245b91 } else { 0x52647a }))
+            .text_size(px(13.0))
+            .font_weight(FontWeight::BOLD)
+            .child("Aa"),
+        )
     }
 }
 
@@ -723,6 +940,7 @@ fn main() {
         }
     };
     Application::new().run(move |cx: &mut App| {
+        let installed_fonts = InstalledFonts::from_names(&cx.text_system().all_font_names());
         #[cfg(target_os = "macos")]
         {
             cx.on_action(|_: &Quit, cx| cx.quit());
@@ -730,7 +948,7 @@ fn main() {
         }
         if let Err(error) = cx.open_window(WindowOptions::default(), |window, cx| {
             let fallback_title = display_path(&path);
-            let view = cx.new(|cx| MarkdownViewer::new(path, cx));
+            let view = cx.new(|cx| MarkdownViewer::new(path, installed_fonts, cx));
             let viewer = view.read(cx);
             let title = viewer
                 .path
@@ -754,6 +972,12 @@ fn main() {
                                         window_menu::Event::ToggleMinimap => {
                                             let _ = weak.update(cx, |viewer, cx| {
                                                 viewer.toggle_minimap(window, cx);
+                                            });
+                                        }
+                                        window_menu::Event::Attached => {
+                                            let _ = weak.update(cx, |viewer, cx| {
+                                                viewer.native_menu_attached = true;
+                                                cx.notify();
                                             });
                                         }
                                         window_menu::Event::Layout(stage) => {
@@ -808,12 +1032,33 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn abbreviates_home_directory_in_display_paths() {
+        let home = Some(Path::new("/home/ibrahim"));
+        assert_eq!(
+            display_path_with_home(Path::new("/home/ibrahim"), home),
+            "~"
+        );
+        assert_eq!(
+            display_path_with_home(Path::new("/home/ibrahim/docs/file.md"), home),
+            "~/docs/file.md"
+        );
+        assert_eq!(
+            display_path_with_home(Path::new("/home/ibrahim2/file.md"), home),
+            "/home/ibrahim2/file.md"
+        );
+    }
+
     #[test]
     fn formats_wsl_paths() {
         assert_eq!(
             display_path(Path::new(r"\\wsl.localhost\Ubuntu\home\user\file.md")),
             "(wsl) ~/file.md"
         );
-        assert_eq!(display_path(Path::new("/tmp/file.md")), "/tmp/file.md");
+        assert_eq!(
+            display_path_with_home(Path::new("/tmp/file.md"), None),
+            "/tmp/file.md"
+        );
     }
 }
