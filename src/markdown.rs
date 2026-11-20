@@ -1,12 +1,25 @@
 use gpui::{FontWeight, HighlightStyle, rgb};
 use std::ops::Range;
-use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Default)]
 pub struct Document {
     pub text: String,
     pub highlights: Vec<(Range<usize>, HighlightStyle)>,
     pub lines: Vec<Line>,
+    pub tables: Vec<Table>,
+}
+
+#[derive(Clone)]
+pub struct Table {
+    pub alignments: Vec<Alignment>,
+    pub rows: Vec<Vec<Range<usize>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alignment {
+    Left,
+    Center,
+    Right,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +34,7 @@ pub enum LineKind {
     Text,
     Heading(usize),
     Code,
+    Table(usize),
 }
 
 struct Builder {
@@ -91,13 +105,11 @@ impl Builder {
                 rest = body;
                 continue;
             }
-            if !bold {
-                if let Some(body) = rest.strip_prefix("**") {
-                    if let Some(end) = body.find("**").filter(|&end| end > 0) {
-                        self.inline(&body[..end], true);
-                        rest = &body[end + 2..];
-                        continue;
-                    }
+            if let Some(body) = rest.strip_prefix("**") {
+                if let Some(end) = body.find("**").filter(|&end| end > 0) {
+                    self.inline(&body[..end], true);
+                    rest = &body[end + 2..];
+                    continue;
                 }
             }
             let first = rest.chars().next().unwrap().len_utf8();
@@ -110,111 +122,91 @@ impl Builder {
     }
 }
 
-fn cells(line: &str) -> Vec<String> {
-    let line = line.trim().trim_matches('|');
+fn cells(line: &str) -> (Vec<String>, bool) {
+    let line = line.trim();
     let mut cells = vec![String::new()];
-    let mut ticks = 0;
+    let mut has_pipe = false;
     let mut chars = line.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\\' && chars.peek() == Some(&'|') {
-            cells.last_mut().unwrap().push(chars.next().unwrap());
-        } else if ch == '`' {
-            let mut count = 1;
-            while chars.peek() == Some(&'`') {
+        match ch {
+            '\\' if chars.peek() == Some(&'|') => {
+                cells.last_mut().unwrap().push(chars.next().unwrap());
+            }
+            '\\' if chars.peek() == Some(&'\\') => {
+                cells.last_mut().unwrap().push_str("\\\\");
                 chars.next();
-                count += 1;
             }
-            if ticks == 0 {
-                ticks = count;
-            } else if ticks == count {
-                ticks = 0;
+            '|' => {
+                has_pipe = true;
+                cells.push(String::new());
             }
-            cells.last_mut().unwrap().push_str(&"`".repeat(count));
-        } else if ch == '|' && ticks == 0 {
-            cells.push(String::new());
-        } else {
-            cells.last_mut().unwrap().push(ch);
+            _ => cells.last_mut().unwrap().push(ch),
         }
     }
-    cells
-        .into_iter()
-        .map(|cell| cell.trim().to_owned())
-        .collect()
+    if line.starts_with('|') {
+        cells.remove(0);
+    }
+    if has_pipe && cells.last().is_some_and(String::is_empty) {
+        cells.pop();
+    }
+    (
+        cells
+            .into_iter()
+            .map(|cell| cell.trim().to_owned())
+            .collect(),
+        has_pipe,
+    )
 }
 
-fn alignment(line: &str) -> Option<Vec<usize>> {
-    if !line.contains('|') {
+fn alignment(cells: &[String]) -> Option<Vec<Alignment>> {
+    if cells.is_empty() {
         return None;
     }
-    cells(line)
+    cells
         .iter()
         .map(|cell| {
-            let middle = cell.trim_matches(':');
-            if middle.len() < 3 || !middle.bytes().all(|b| b == b'-') {
+            let middle = cell.strip_prefix(':').unwrap_or(cell);
+            let middle = middle.strip_suffix(':').unwrap_or(middle);
+            if middle.is_empty() || !middle.bytes().all(|b| b == b'-') {
                 return None;
             }
             Some(if cell.starts_with(':') && cell.ends_with(':') {
-                1
+                Alignment::Center
             } else if cell.ends_with(':') {
-                2
+                Alignment::Right
             } else {
-                0
+                Alignment::Left
             })
         })
         .collect()
 }
 
-fn table(builder: &mut Builder, rows: &[Vec<String>], aligns: &[usize]) {
-    let widths: Vec<_> = (0..aligns.len())
-        .map(|col| {
-            rows.iter()
-                .map(|row| {
-                    let mut cell = Builder {
-                        document: Document::default(),
-                    };
-                    cell.inline(row.get(col).map(String::as_str).unwrap_or(""), false);
-                    UnicodeWidthStr::width(cell.document.text.as_str())
-                })
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
-    let border = |left: char, joint: char, right: char| {
-        format!(
-            "{left}{}{right}\n",
-            widths
-                .iter()
-                .map(|w| "─".repeat(w + 2))
-                .collect::<Vec<_>>()
-                .join(&joint.to_string())
-        )
-    };
-    builder.plain(&border('┌', '┬', '┐'));
+fn table(
+    builder: &mut Builder,
+    rows: &[Vec<String>],
+    alignments: Vec<Alignment>,
+    line_kinds: &mut Vec<(usize, LineKind)>,
+) {
+    let kind = LineKind::Table(builder.document.tables.len());
+    let mut cell_ranges = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
-        builder.plain("│");
-        for (col, width) in widths.iter().enumerate() {
-            let cell = row.get(col).map(String::as_str).unwrap_or("");
-            let mut measured = Builder {
-                document: Document::default(),
-            };
-            measured.inline(cell, index == 0);
-            let padding =
-                width.saturating_sub(UnicodeWidthStr::width(measured.document.text.as_str()));
-            let left = match aligns[col] {
-                1 => padding / 2,
-                2 => padding,
-                _ => 0,
-            };
-            builder.plain(&" ".repeat(left + 1));
-            builder.inline(cell, index == 0);
-            builder.plain(&format!("{}│", " ".repeat(padding - left + 1)));
+        line_kinds.push((builder.document.text.len(), kind));
+        let mut ranges = Vec::with_capacity(alignments.len());
+        for col in 0..alignments.len() {
+            if col != 0 {
+                builder.plain("\t");
+            }
+            let start = builder.document.text.len();
+            builder.inline(row.get(col).map_or("", String::as_str), index == 0);
+            ranges.push(start..builder.document.text.len());
         }
         builder.plain("\n");
-        if index == 0 {
-            builder.plain(&border('├', '┼', '┤'));
-        }
+        cell_ranges.push(ranges);
     }
-    builder.plain(&border('└', '┴', '┘'));
+    builder.document.tables.push(Table {
+        alignments,
+        rows: cell_ranges,
+    });
 }
 
 pub fn heading_level(line: &str) -> Option<usize> {
@@ -266,24 +258,6 @@ pub fn layout(text: &str) -> Document {
             fence = Some((marker, count));
             continue;
         }
-        if line.contains('|') && index < lines.len() {
-            if let Some(aligns) = alignment(lines[index]) {
-                let header = cells(line);
-                if header.len() == aligns.len() {
-                    index += 1;
-                    let mut rows = vec![header];
-                    while index < lines.len()
-                        && lines[index].contains('|')
-                        && !lines[index].trim().is_empty()
-                    {
-                        rows.push(cells(lines[index]));
-                        index += 1;
-                    }
-                    table(&mut builder, &rows, &aligns);
-                    continue;
-                }
-            }
-        }
         if let Some(level) = heading_level(line) {
             line_kinds.push((builder.document.text.len(), LineKind::Heading(level)));
             let body = trimmed[level..].trim_start_matches([' ', '\t']);
@@ -301,6 +275,42 @@ pub fn layout(text: &str) -> Document {
         } else if let Some(code) = line.strip_prefix("    ") {
             line_kinds.push((builder.document.text.len(), LineKind::Code));
             builder.plain(code);
+        } else if !line.trim().is_empty()
+            && index < lines.len()
+            && !lines[index].starts_with("    ")
+            && !lines[index].starts_with('\t')
+            && (line.contains('|') || lines[index].contains('|'))
+        {
+            let (header, header_pipe) = cells(line);
+            let (delimiter, delimiter_pipe) = cells(lines[index]);
+            if (header_pipe || delimiter_pipe)
+                && header.len() == delimiter.len()
+                && let Some(aligns) = alignment(&delimiter)
+            {
+                index += 1;
+                let mut rows = vec![header];
+                while let Some(next) = lines.get(index).copied() {
+                    let trimmed = next.trim_start_matches(' ');
+                    if next.starts_with("    ")
+                        || heading_level(next).is_some()
+                        || trimmed.starts_with(['>', '\t'])
+                        || trimmed.starts_with("```")
+                        || trimmed.starts_with("~~~")
+                        || !next.contains('|')
+                    {
+                        break;
+                    }
+                    let (row, has_pipe) = cells(next);
+                    if !has_pipe {
+                        break;
+                    }
+                    rows.push(row);
+                    index += 1;
+                }
+                table(&mut builder, &rows, aligns, &mut line_kinds);
+            } else {
+                builder.inline(line, false);
+            }
         } else {
             builder.inline(line, false);
         }
@@ -353,11 +363,63 @@ mod tests {
     }
     #[test]
     fn tables() {
+        let document = layout("| A | B | C |\n| :--- | :---: | ---: |\n| 猫 | 🙂 | 42 |\n");
+        assert_eq!(document.text, "A\tB\tC\n猫\t🙂\t42\n");
+        let table = &document.tables[0];
         assert_eq!(
-            layout("| A | B |\n| :--- | ---: |\n| x | 42 |\n").text,
-            "┌───┬────┐\n│ A │  B │\n├───┼────┤\n│ x │ 42 │\n└───┴────┘\n"
+            table.alignments,
+            [Alignment::Left, Alignment::Center, Alignment::Right]
         );
+        let body: Vec<_> = table.rows[1]
+            .iter()
+            .map(|range| &document.text[range.clone()])
+            .collect();
+        assert_eq!(body, ["猫", "🙂", "42"]);
     }
+    #[test]
+    fn table_rows_keep_empty_columns_and_escaped_pipes() {
+        assert_eq!(
+            cells("|| B ||"),
+            (vec![String::new(), "B".to_owned(), String::new()], true)
+        );
+        let document = layout(
+            "| **A** | B |\n| - | -: |\n| `x\\|y` |\n| z | 42 | ignored |\n# After | table\n",
+        );
+        assert!(!document.text.contains("**"));
+        assert_eq!(document.text, "A\tB\nx|y\t\nz\t42\nAfter | table\n");
+        assert!(document.tables[0].rows[1][1].is_empty());
+        assert!(
+            document.lines[..3]
+                .iter()
+                .all(|line| line.kind == LineKind::Table(0))
+        );
+        assert_eq!(document.lines[3].kind, LineKind::Heading(1));
+    }
+
+    #[test]
+    fn single_column_tables_do_not_consume_indented_code() {
+        let document = layout("| Header |\n---\n| value |\n    | code |\n");
+        assert_eq!(document.lines[0].kind, LineKind::Table(0));
+        assert_eq!(document.lines.last().unwrap().kind, LineKind::Code);
+    }
+
+    #[test]
+    fn separate_tables_have_distinct_ids() {
+        let document = layout("| First |\n| --- |\n\n| Second |\n| --- |\n| value |\n");
+        let kinds: Vec<_> = document.lines.iter().map(|line| line.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                LineKind::Table(0),
+                LineKind::Text,
+                LineKind::Table(1),
+                LineKind::Table(1)
+            ]
+        );
+        assert_eq!(document.tables[0].rows.len(), 1);
+        assert_eq!(document.tables[1].rows.len(), 2);
+    }
+
     #[test]
     fn inline_formatting() {
         assert_eq!(layout("**bold** `code` \\*\n").text, "bold code *\n");

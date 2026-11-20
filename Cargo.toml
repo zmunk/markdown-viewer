@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-unicode-width = "0.2"
 gpui = { version = "0.2.2", default-features = false, features = ["x11", "font-kit"] }
 notify = "8.2.2"
 
@@ -13,6 +12,10 @@ xattr = { path = "vendor/xattr" }
 
 [build-dependencies]
 embed-resource = "3.0.12"
+
+[target."cfg(windows)".dependencies]
+raw-window-handle = "0.6.2"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target."cfg(windows)".build-dependencies]
 embed-manifest = "1.5.1"

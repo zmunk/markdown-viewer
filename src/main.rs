@@ -15,10 +15,35 @@ use gpui::{
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 mod markdown;
+#[cfg(target_os = "windows")]
+mod window_menu;
+
+#[cfg(target_os = "macos")]
+gpui::actions!(viewer, [Quit, ToggleMinimap]);
+
+#[cfg(target_os = "macos")]
+fn set_view_menu(cx: &App, minimap_enabled: bool) {
+    let label = if minimap_enabled {
+        "Hide Minimap"
+    } else {
+        "Show Minimap"
+    };
+    cx.set_menus(vec![
+        gpui::Menu {
+            name: "Markdown Viewer".into(),
+            items: vec![gpui::MenuItem::action("Quit Markdown Viewer", Quit)],
+        },
+        gpui::Menu {
+            name: "View".into(),
+            items: vec![gpui::MenuItem::action(label, ToggleMinimap)],
+        },
+    ]);
+}
 
 const RELOAD_DELAY: Duration = Duration::from_millis(150);
 const LINE_HEIGHT: f32 = 21.0;
-const DOCUMENT_PADDING: f32 = 20.0;
+const TABLE_ROW_HEIGHT: f32 = 30.0;
+const DOCUMENT_PADDING: f32 = 200.0;
 const MINIMAP_WIDTH: f32 = 80.0;
 
 struct MarkdownViewer {
@@ -32,11 +57,61 @@ struct MarkdownViewer {
     scroll: ScrollHandle,
     focus: FocusHandle,
     minimap_enabled: bool,
+    view_menu_open: bool,
+    #[cfg(target_os = "windows")]
+    menu_events: Option<Receiver<()>>,
     selection: Option<(usize, usize)>,
     selection_anchor: Option<usize>,
     dragging_minimap: bool,
     minimap_grab: f32,
     minimap_metrics: (f32, f32, f32),
+}
+
+struct TextSegment {
+    range: Range<usize>,
+    layout: TextLayout,
+}
+
+impl TextSegment {
+    fn index_for_position(&self, position: Point<Pixels>) -> usize {
+        let index = self
+            .layout
+            .index_for_position(position)
+            .unwrap_or_else(|i| i);
+        self.range.start + index.min(self.range.len())
+    }
+}
+
+enum SelectionRow {
+    Line(TextSegment),
+    Table(Vec<TextSegment>),
+}
+
+impl SelectionRow {
+    fn bottom(&self) -> Pixels {
+        match self {
+            Self::Line(text) => text.layout.bounds().bottom(),
+            Self::Table(cells) => {
+                cells[0].layout.bounds().bottom() + px((TABLE_ROW_HEIGHT - LINE_HEIGHT) / 2.0)
+            }
+        }
+    }
+
+    fn index_for_position(&self, mut position: Point<Pixels>) -> usize {
+        match self {
+            Self::Line(text) => text.index_for_position(position),
+            Self::Table(cells) => {
+                let col = cells.partition_point(|cell| cell.layout.bounds().right() <= position.x);
+                if let Some(cell) = cells.get(col) {
+                    let bounds = cell.layout.bounds();
+                    position.y = position.y.clamp(bounds.top(), bounds.bottom());
+                    cell.index_for_position(position)
+                } else {
+                    cells.last().unwrap().range.end
+                }
+            }
+        }
+    }
 }
 
 fn display_path(path: &Path) -> String {
@@ -66,7 +141,11 @@ fn display_path(path: &Path) -> String {
 }
 
 impl MarkdownViewer {
-    fn new(path: PathBuf, cx: &mut Context<Self>) -> Self {
+    fn new(path: PathBuf, window: &Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(target_os = "windows")]
+        let menu_events = window_menu::install(window);
+        #[cfg(not(target_os = "windows"))]
+        let _ = window;
         let mut viewer = Self {
             path: None,
             document: markdown::Document::default(),
@@ -78,6 +157,9 @@ impl MarkdownViewer {
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             minimap_enabled: true,
+            view_menu_open: false,
+            #[cfg(target_os = "windows")]
+            menu_events,
             selection: None,
             selection_anchor: None,
             dragging_minimap: false,
@@ -152,7 +234,35 @@ impl MarkdownViewer {
         }
     }
 
+    fn toggle_minimap(&mut self, cx: &mut Context<Self>) {
+        self.minimap_enabled = !self.minimap_enabled;
+        self.view_menu_open = false;
+        self.dragging_minimap = false;
+        #[cfg(target_os = "macos")]
+        set_view_menu(cx, self.minimap_enabled);
+        cx.notify();
+    }
+
+    fn uses_window_menu(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.menu_events.is_some()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            cfg!(target_os = "macos")
+        }
+    }
+
     fn process_events(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "windows")]
+        while self
+            .menu_events
+            .as_ref()
+            .is_some_and(|events| events.try_recv().is_ok())
+        {
+            self.toggle_minimap(cx);
+        }
         let mut changed = false;
         if let Some(events) = &self.events {
             while let Ok(event) = events.try_recv() {
@@ -199,7 +309,15 @@ impl MarkdownViewer {
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let command = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
-        if command && key.eq_ignore_ascii_case("a") {
+        if !self.uses_window_menu() && event.keystroke.modifiers.alt && key == "v" {
+            self.view_menu_open = !self.view_menu_open;
+            cx.notify();
+        } else if key == "enter" && self.view_menu_open {
+            self.toggle_minimap(cx);
+        } else if key == "escape" && self.view_menu_open {
+            self.view_menu_open = false;
+            cx.notify();
+        } else if command && key.eq_ignore_ascii_case("a") {
             self.selection = Some((0, self.document.text.len()));
             cx.notify();
         } else if command && key.eq_ignore_ascii_case("c") {
@@ -212,17 +330,11 @@ impl MarkdownViewer {
         }
     }
 
-    fn select_position(&mut self, layouts: &[TextLayout], position: Point<Pixels>, extend: bool) {
-        let row = layouts.partition_point(|layout| layout.bounds().bottom() <= position.y);
-        let index = match (layouts.get(row), self.document.lines.get(row)) {
-            (Some(layout), Some(line)) => {
-                let index = layout
-                    .index_for_position(position)
-                    .unwrap_or_else(|index| index);
-                line.range.start + index.min(line.range.len())
-            }
-            _ => self.document.text.len(),
-        };
+    fn select_position(&mut self, layouts: &[SelectionRow], position: Point<Pixels>, extend: bool) {
+        let row = layouts.partition_point(|layout| layout.bottom() <= position.y);
+        let index = layouts.get(row).map_or(self.document.text.len(), |layout| {
+            layout.index_for_position(position)
+        });
         if !extend {
             self.selection_anchor = Some(index);
         }
@@ -294,12 +406,108 @@ fn line_highlights(
     runs
 }
 
+fn render_table(
+    id: usize,
+    table: &markdown::Table,
+    document: &markdown::Document,
+    selection: &Range<usize>,
+    layouts: &mut Vec<SelectionRow>,
+) -> gpui::Stateful<gpui::Div> {
+    let grid_color = rgb(0xd5dbe3);
+    let mut grid = div()
+        .flex()
+        .flex_shrink_0()
+        .border_1()
+        .border_color(grid_color);
+    let mut cell_layouts: Vec<_> = table
+        .rows
+        .iter()
+        .map(|_| Vec::with_capacity(table.alignments.len()))
+        .collect();
+    // Let each column take the width of its widest shaped cell, including font fallback.
+    for (col, alignment) in table.alignments.iter().enumerate() {
+        let mut column = div().flex().flex_col().flex_shrink_0();
+        if col + 1 < table.alignments.len() {
+            column = column.border_r_1().border_color(grid_color);
+        }
+        for (row, ranges) in table.rows.iter().enumerate() {
+            let range = ranges[col].clone();
+            let source = if range.is_empty() {
+                " "
+            } else {
+                &document.text[range.clone()]
+            };
+            let highlights = line_highlights(&range, &document.highlights, selection);
+            let text = StyledText::new(source.to_owned()).with_highlights(highlights);
+            cell_layouts[row].push(TextSegment {
+                range,
+                layout: text.layout().clone(),
+            });
+            let mut cell = div()
+                .flex()
+                .items_center()
+                .h(px(TABLE_ROW_HEIGHT))
+                .px(px(10.0))
+                .whitespace_nowrap();
+            cell = match alignment {
+                markdown::Alignment::Left => cell.justify_start(),
+                markdown::Alignment::Center => cell.justify_center(),
+                markdown::Alignment::Right => cell.justify_end(),
+            };
+            if row + 1 < table.rows.len() {
+                cell = cell.border_b_1().border_color(grid_color);
+            }
+            if row == 0 {
+                cell = cell.bg(rgb(0xeaf0f6));
+            } else if row % 2 == 0 {
+                cell = cell.bg(rgb(0xf7f9fb));
+            }
+            column = column.child(cell.child(text));
+        }
+        grid = grid.child(column);
+    }
+    layouts.extend(cell_layouts.into_iter().map(SelectionRow::Table));
+    let mut scroll = div()
+        .id(("table", id))
+        .w_full()
+        .flex()
+        .overflow_x_scroll()
+        .child(grid);
+    scroll.style().restrict_scroll_to_axis = Some(true);
+    scroll
+}
+
 impl Render for MarkdownViewer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let selection = self.selection.map_or(0..0, |(a, b)| a.min(b)..a.max(b));
         let mut layouts = Vec::with_capacity(self.document.lines.len());
-        let mut rows = div().w_full().flex().flex_col().px(px(DOCUMENT_PADDING));
-        for line in &self.document.lines {
+        let (height, max_offset, offset) = self.scroll_metrics();
+        let show_minimap = self.minimap_enabled && max_offset > 0.0;
+        let width = f32::from(window.viewport_size().width);
+        // Keep room for text and tables in narrow windows.
+        let padding = ((width - MINIMAP_WIDTH - 360.0) / 2.0).clamp(20.0, DOCUMENT_PADDING);
+        let mut rows = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .px(px(padding))
+            .pb(px(80.0));
+        let mut lines = self.document.lines.iter();
+        while let Some(line) = lines.next() {
+            if let markdown::LineKind::Table(id) = line.kind {
+                let table = &self.document.tables[id];
+                rows = rows.child(render_table(
+                    id,
+                    table,
+                    &self.document,
+                    &selection,
+                    &mut layouts,
+                ));
+                for _ in 1..table.rows.len() {
+                    lines.next();
+                }
+                continue;
+            }
             let source = &self.document.text[line.range.clone()];
             let (source, range) = if source.is_empty() {
                 // Give blank lines a line box and a visible selection when their newline is selected.
@@ -309,7 +517,10 @@ impl Render for MarkdownViewer {
             };
             let highlights = line_highlights(&range, &self.document.highlights, &selection);
             let text = StyledText::new(source.to_owned()).with_highlights(highlights);
-            layouts.push(text.layout().clone());
+            layouts.push(SelectionRow::Line(TextSegment {
+                range: line.range.clone(),
+                layout: text.layout().clone(),
+            }));
             let mut row = div().w_full();
             match line.kind {
                 markdown::LineKind::Heading(level) => {
@@ -321,21 +532,20 @@ impl Render for MarkdownViewer {
                 }
                 markdown::LineKind::Code => row = row.bg(rgb(0xe8e8e8)),
                 markdown::LineKind::Text => {}
+                markdown::LineKind::Table(_) => unreachable!(),
             }
             rows = rows.child(row.child(text));
         }
         let drag_layouts = Rc::new(layouts);
         let click_layouts = drag_layouts.clone();
         let focus = self.focus.clone();
-        let (height, max_offset, offset) = self.scroll_metrics();
-        let show_minimap = self.minimap_enabled && max_offset > 0.0;
         let mut body = div()
             .flex()
             .flex_row()
             .flex_1()
             .min_h(px(0.0))
             .overflow_hidden();
-        let contents = div()
+        let mut contents = div()
             .id("document-scroll")
             .flex_1()
             .min_w(px(0.0))
@@ -373,6 +583,7 @@ impl Render for MarkdownViewer {
                 cx.listener(|viewer, _, _, _| viewer.selection_anchor = None),
             )
             .child(rows);
+        contents.style().restrict_scroll_to_axis = Some(true);
         body = body.child(contents);
         if show_minimap {
             let thumb_height = thumb_height(height, max_offset);
@@ -457,32 +668,81 @@ impl Render for MarkdownViewer {
         for error in [&self.error, &self.watch_error].into_iter().flatten() {
             header = header.child(div().text_color(rgb(0xbb3333)).child(error.clone()));
         }
-        div()
+        let viewer = div()
             .id("viewer")
             .track_focus(&focus)
             .on_key_down(cx.listener(Self::on_key))
+            .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0xfaf9f6))
-            .child(
-                div().h(px(32.0)).flex().items_center().child(
-                    div()
-                        .id("toggle-minimap")
-                        .px_2()
-                        .on_click(cx.listener(|viewer, _, _, cx| {
-                            viewer.minimap_enabled = !viewer.minimap_enabled;
-                            cx.notify();
-                        }))
-                        .child(if self.minimap_enabled {
-                            "View · Minimap ✓"
-                        } else {
-                            "View · Minimap"
-                        }),
-                ),
-            )
-            .child(header)
-            .child(body)
+            .bg(rgb(0xfaf9f6));
+        #[cfg(target_os = "macos")]
+        let viewer = viewer.on_action(cx.listener(|viewer, _: &ToggleMinimap, _, cx| {
+            viewer.toggle_minimap(cx);
+        }));
+        let mut viewer = viewer;
+        if !self.uses_window_menu() {
+            viewer = viewer.child(
+                div()
+                    .h(px(28.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("view-menu")
+                            .px_2()
+                            .hover(|style| style.bg(rgb(0xe4e8ef)))
+                            .on_click(cx.listener(|viewer, _, window, cx| {
+                                viewer.focus.focus(window);
+                                viewer.view_menu_open = true;
+                                cx.notify();
+                            }))
+                            .child("View"),
+                    ),
+            );
+        }
+        viewer = viewer.child(header).child(body);
+        if self.view_menu_open {
+            viewer = viewer.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(
+                        div()
+                            .id("view-menu-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .occlude()
+                            .on_click(cx.listener(|viewer, _, _, cx| {
+                                viewer.view_menu_open = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-minimap")
+                            .absolute()
+                            .top(px(28.0))
+                            .left(px(0.0))
+                            .occlude()
+                            .bg(rgb(0xffffff))
+                            .border_1()
+                            .border_color(rgb(0xd0d0d0))
+                            .px_2()
+                            .py_1()
+                            .hover(|style| style.bg(rgb(0xe4e8ef)))
+                            .on_click(cx.listener(|viewer, _, _, cx| viewer.toggle_minimap(cx)))
+                            .child(if self.minimap_enabled {
+                                "✓ Minimap"
+                            } else {
+                                "   Minimap"
+                            }),
+                    ),
+            );
+        }
+        viewer
     }
 }
 
@@ -496,9 +756,14 @@ fn main() {
         }
     };
     Application::new().run(move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        {
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            set_view_menu(cx, true);
+        }
         if let Err(error) = cx.open_window(WindowOptions::default(), |window, cx| {
             let fallback_title = display_path(&path);
-            let view = cx.new(|cx| MarkdownViewer::new(path, cx));
+            let view = cx.new(|cx| MarkdownViewer::new(path, window, cx));
             let viewer = view.read(cx);
             let title = viewer
                 .path

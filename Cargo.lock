@@ -3088,7 +3088,8 @@ dependencies = [
  "embed-resource",
  "gpui",
  "notify",
- "unicode-width",
+ "raw-window-handle",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
