@@ -694,7 +694,7 @@ impl Render for MarkdownViewer {
                         .line_height(px(size + 8.0))
                         .font_weight(FontWeight::BOLD);
                 }
-                markdown::LineKind::Code => row = row.bg(rgb(0xe8e8e8)),
+                markdown::LineKind::Code => row = row.px(px(8.0)).bg(rgb(0xe8e8e8)),
                 markdown::LineKind::Text => {}
                 markdown::LineKind::Table(_) => unreachable!(),
             }

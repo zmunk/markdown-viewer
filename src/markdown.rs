@@ -97,7 +97,9 @@ impl Builder {
                     let mut style = normal;
                     style.color = Some(rgb(0xb45309).into());
                     style.background_color = Some(rgb(0xe8e8e8).into());
+                    self.push(" ", style);
                     self.push(code, style);
+                    self.push(" ", style);
                     rest = &body[end + count..];
                     continue;
                 }
@@ -386,7 +388,7 @@ mod tests {
             "| **A** | B |\n| - | -: |\n| `x\\|y` |\n| z | 42 | ignored |\n# After | table\n",
         );
         assert!(!document.text.contains("**"));
-        assert_eq!(document.text, "A\tB\nx|y\t\nz\t42\nAfter | table\n");
+        assert_eq!(document.text, "A\tB\n x|y \t\nz\t42\nAfter | table\n");
         assert!(document.tables[0].rows[1][1].is_empty());
         assert!(
             document.lines[..3]
@@ -422,6 +424,6 @@ mod tests {
 
     #[test]
     fn inline_formatting() {
-        assert_eq!(layout("**bold** `code` \\*\n").text, "bold code *\n");
+        assert_eq!(layout("**bold** `code` \\*\n").text, "bold  code  *\n");
     }
 }
