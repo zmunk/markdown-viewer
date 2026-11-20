@@ -12,8 +12,10 @@ xattr = { path = "vendor/xattr" }
 
 [build-dependencies]
 embed-resource = "3.0.12"
+resvg = { version = "0.45.1", default-features = false }
 
 [target."cfg(windows)".dependencies]
+async-channel = "2.5.0"
 raw-window-handle = "0.6.2"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 

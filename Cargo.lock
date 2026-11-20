@@ -3084,11 +3084,13 @@ dependencies = [
 name = "markdown-viewer"
 version = "0.1.0"
 dependencies = [
+ "async-channel 2.5.0",
  "embed-manifest",
  "embed-resource",
  "gpui",
  "notify",
  "raw-window-handle",
+ "resvg",
  "windows-sys 0.61.2",
 ]
 
