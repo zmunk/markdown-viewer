@@ -122,10 +122,14 @@ const RELOAD_DELAY: Duration = Duration::from_millis(150);
 const LINE_HEIGHT: f32 = 21.0;
 const TABLE_ROW_HEIGHT: f32 = 30.0;
 const DOCUMENT_PADDING: f32 = 200.0;
+const DOCUMENT_TOP_PADDING: f32 = 24.0;
 const MINIMAP_WIDTH: f32 = 80.0;
+const MINIMAP_TOP_INSET: f32 = 12.0;
+const MINIMAP_RIGHT_INSET: f32 = 12.0;
 const CONTROL_SIZE: f32 = 28.0;
 const CONTROL_INSET: f32 = 10.0;
 const CONTROL_GAP: f32 = 6.0;
+const MINIMAP_BOTTOM_INSET: f32 = CONTROL_INSET + CONTROL_SIZE + CONTROL_GAP;
 const FONT_BUTTON_RIGHT: f32 = CONTROL_INSET + CONTROL_SIZE + CONTROL_GAP;
 
 struct MarkdownViewer {
@@ -515,18 +519,29 @@ impl MarkdownViewer {
         )
     }
 
+    fn minimap_y(&self, y: f32) -> f32 {
+        y - f32::from(self.scroll.bounds().origin.y) - MINIMAP_TOP_INSET
+    }
+
     fn scroll_minimap(&mut self, y: f32) {
         let (height, max_offset, _) = self.scroll_metrics();
-        let travel = (height - thumb_height(height, max_offset)).max(1.0);
-        let top = f32::from(self.scroll.bounds().origin.y);
-        let fraction = ((y - top - self.minimap_grab) / travel).clamp(0.0, 1.0);
-        self.scroll
-            .set_offset(point(px(0.0), px(-fraction * max_offset)));
+        let track_height = minimap_track_height(height);
+        let travel = track_height - thumb_height(track_height, height, max_offset);
+        if travel > 0.0 {
+            let fraction = ((self.minimap_y(y) - self.minimap_grab) / travel).clamp(0.0, 1.0);
+            self.scroll
+                .set_offset(point(px(0.0), px(-fraction * max_offset)));
+        }
     }
 }
 
-fn thumb_height(height: f32, max_offset: f32) -> f32 {
-    (height * height / (height + max_offset)).clamp(12.0_f32.min(height), height)
+fn minimap_track_height(viewport_height: f32) -> f32 {
+    (viewport_height - MINIMAP_TOP_INSET - MINIMAP_BOTTOM_INSET).max(0.0)
+}
+
+fn thumb_height(track_height: f32, viewport_height: f32, max_offset: f32) -> f32 {
+    (track_height * viewport_height / (viewport_height + max_offset))
+        .clamp(12.0_f32.min(track_height), track_height)
 }
 
 // Keep syntax colors and weights while replacing the background inside the selection.
@@ -646,15 +661,18 @@ impl Render for MarkdownViewer {
         let selection = self.selection.map_or(0..0, |(a, b)| a.min(b)..a.max(b));
         let mut layouts = Vec::with_capacity(self.document.lines.len());
         let (height, max_offset, offset) = self.scroll_metrics();
-        let show_minimap = self.minimap_enabled && max_offset > 0.0;
+        let track_height = minimap_track_height(height);
+        let show_minimap = self.minimap_enabled && max_offset > 0.0 && track_height > 12.0;
         let width = f32::from(window.viewport_size().width);
         // Keep room for text and tables in narrow windows.
-        let padding = ((width - MINIMAP_WIDTH - 360.0) / 2.0).clamp(20.0, DOCUMENT_PADDING);
+        let padding = ((width - MINIMAP_WIDTH - MINIMAP_RIGHT_INSET - 360.0) / 2.0)
+            .clamp(20.0, DOCUMENT_PADDING);
         let mut rows = div()
             .w_full()
             .flex()
             .flex_col()
             .px(px(padding))
+            .pt(px(DOCUMENT_TOP_PADDING))
             .pb(px(80.0));
         let mut lines = self.document.lines.iter();
         while let Some(line) = lines.next() {
@@ -750,23 +768,25 @@ impl Render for MarkdownViewer {
         contents.style().restrict_scroll_to_axis = Some(true);
         body = body.child(contents);
         if show_minimap {
-            let thumb_height = thumb_height(height, max_offset);
-            let thumb_top = (offset / max_offset).clamp(0.0, 1.0) * (height - thumb_height);
+            let thumb_height = thumb_height(track_height, height, max_offset);
+            let thumb_top = (offset / max_offset).clamp(0.0, 1.0) * (track_height - thumb_height);
             let mut map = div()
                 .id("minimap")
                 .relative()
                 .w(px(MINIMAP_WIDTH))
                 .flex_shrink_0()
-                .h_full()
+                .mt(px(MINIMAP_TOP_INSET))
+                .mb(px(MINIMAP_BOTTOM_INSET))
+                .mr(px(MINIMAP_RIGHT_INSET))
                 .flex()
                 .flex_col()
+                .overflow_hidden()
                 .bg(rgb(0xebebeb))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |viewer, event: &MouseDownEvent, _window, cx| {
                         viewer.dragging_minimap = true;
-                        let top = f32::from(viewer.scroll.bounds().origin.y);
-                        let relative = f32::from(event.position.y) - top;
+                        let relative = viewer.minimap_y(f32::from(event.position.y));
                         viewer.minimap_grab =
                             if relative >= thumb_top && relative <= thumb_top + thumb_height {
                                 relative - thumb_top
@@ -793,7 +813,7 @@ impl Render for MarkdownViewer {
                     MouseButton::Left,
                     cx.listener(|viewer, _, _, _| viewer.dragging_minimap = false),
                 );
-            let row_height = height / self.document.lines.len().max(1) as f32;
+            let row_height = track_height / self.document.lines.len().max(1) as f32;
             for (index, line) in self.document.lines.iter().enumerate() {
                 if line.range.is_empty() {
                     continue;

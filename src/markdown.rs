@@ -60,6 +60,38 @@ impl Builder {
         self.push(text, HighlightStyle::default());
     }
 
+    fn flush_paragraph(&mut self, paragraph: &mut String) {
+        self.inline(paragraph, false);
+        paragraph.clear();
+    }
+
+    fn text_line(&mut self, paragraph: &mut String, line: &str) {
+        let content = line.trim_end_matches(['\r', '\n']);
+        if content.trim().is_empty() || starts_text_block(content) {
+            self.flush_paragraph(paragraph);
+            self.inline(line, false);
+            return;
+        }
+        if paragraph.is_empty() {
+            paragraph.push_str(line);
+        } else {
+            paragraph.truncate(paragraph.trim_end_matches([' ', '\t', '\r', '\n']).len());
+            paragraph.push(' ');
+            paragraph.push_str(line.trim_start_matches([' ', '\t']));
+        }
+        let hard_break = content.ends_with("  ")
+            || content
+                .bytes()
+                .rev()
+                .take_while(|&byte| byte == b'\\')
+                .count()
+                % 2
+                == 1;
+        if content.len() < line.len() && hard_break {
+            self.flush_paragraph(paragraph);
+        }
+    }
+
     fn inline(&mut self, mut rest: &str, bold: bool) {
         let mut normal = HighlightStyle::default();
         if bold {
@@ -224,6 +256,27 @@ pub fn heading_level(line: &str) -> Option<usize> {
     .then_some(level)
 }
 
+fn starts_text_block(line: &str) -> bool {
+    let line = line.trim_start_matches([' ', '\t']);
+    if line.starts_with('>') {
+        return true;
+    }
+    let marker = line.split_ascii_whitespace().next().unwrap_or("");
+    matches!(marker, "-" | "+" | "*")
+        || marker.strip_suffix(['.', ')']).is_some_and(|digits| {
+            (1..=9).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        || {
+            let mut chars = line.bytes().filter(|&byte| !matches!(byte, b' ' | b'\t'));
+            chars.next().is_some_and(|rule| {
+                matches!(rule, b'-' | b'*' | b'_')
+                    && chars.next() == Some(rule)
+                    && chars.next() == Some(rule)
+                    && chars.all(|byte| byte == rule)
+            })
+        }
+}
+
 pub fn layout(text: &str) -> Document {
     let mut builder = Builder {
         document: Document::default(),
@@ -231,6 +284,7 @@ pub fn layout(text: &str) -> Document {
     let lines: Vec<_> = text.split_inclusive('\n').collect();
     let mut fence: Option<(u8, usize)> = None;
     let mut line_kinds = Vec::new();
+    let mut paragraph = String::new();
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
@@ -257,10 +311,12 @@ pub fn layout(text: &str) -> Document {
             && count >= 3
             && (marker != b'`' || !trimmed[count..].contains('`'))
         {
+            builder.flush_paragraph(&mut paragraph);
             fence = Some((marker, count));
             continue;
         }
         if let Some(level) = heading_level(line) {
+            builder.flush_paragraph(&mut paragraph);
             line_kinds.push((builder.document.text.len(), LineKind::Heading(level)));
             let body = trimmed[level..].trim_start_matches([' ', '\t']);
             let content = body.trim_end_matches(['\r', '\n']);
@@ -274,11 +330,13 @@ pub fn layout(text: &str) -> Document {
             };
             builder.inline(content, false);
             builder.plain(ending);
+        } else if line.trim().is_empty() {
+            builder.text_line(&mut paragraph, line);
         } else if let Some(code) = line.strip_prefix("    ") {
+            builder.flush_paragraph(&mut paragraph);
             line_kinds.push((builder.document.text.len(), LineKind::Code));
             builder.plain(code);
-        } else if !line.trim().is_empty()
-            && index < lines.len()
+        } else if index < lines.len()
             && !lines[index].starts_with("    ")
             && !lines[index].starts_with('\t')
             && (line.contains('|') || lines[index].contains('|'))
@@ -289,6 +347,7 @@ pub fn layout(text: &str) -> Document {
                 && header.len() == delimiter.len()
                 && let Some(aligns) = alignment(&delimiter)
             {
+                builder.flush_paragraph(&mut paragraph);
                 index += 1;
                 let mut rows = vec![header];
                 while let Some(next) = lines.get(index).copied() {
@@ -311,12 +370,13 @@ pub fn layout(text: &str) -> Document {
                 }
                 table(&mut builder, &rows, aligns, &mut line_kinds);
             } else {
-                builder.inline(line, false);
+                builder.text_line(&mut paragraph, line);
             }
         } else {
-            builder.inline(line, false);
+            builder.text_line(&mut paragraph, line);
         }
     }
+    builder.flush_paragraph(&mut paragraph);
     let mut offset = 0;
     let mut kinds = line_kinds.into_iter().peekable();
     builder.document.lines = builder
@@ -420,6 +480,34 @@ mod tests {
         );
         assert_eq!(document.tables[0].rows.len(), 1);
         assert_eq!(document.tables[1].rows.len(), 2);
+    }
+
+    #[test]
+    fn joins_prose_and_preserves_blank_lines_and_blocks() {
+        let document = layout(concat!(
+            "First **bold\r\n  continuation**\r\n    \r\nNext\nparagraph\n",
+            "# Title\nMore\ntext\n```\ncode\ncode\n```\n- item\n- item\nLast",
+        ));
+        assert_eq!(
+            document.text,
+            "First bold continuation\r\n    \r\nNext paragraph\nTitle\nMore text\ncode\ncode\n- item\n- item\nLast"
+        );
+        assert_eq!(document.highlights.len(), 1);
+        assert_eq!(
+            &document.text[document.highlights[0].0.clone()],
+            "bold continuation"
+        );
+        assert_eq!(document.lines[3].kind, LineKind::Heading(1));
+        assert_eq!(document.lines[5].kind, LineKind::Code);
+        assert_eq!(document.lines[6].kind, LineKind::Code);
+    }
+
+    #[test]
+    fn preserves_hard_breaks() {
+        assert_eq!(
+            layout("First\ncontinued  \nNext\\\nLast").text,
+            "First continued  \nNext\\\nLast"
+        );
     }
 
     #[test]
