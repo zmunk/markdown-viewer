@@ -1,0 +1,31 @@
+--- a/src/platform/linux/x11/window.rs
++++ b/src/platform/linux/x11/window.rs
+@@ -1604,21 +1604,22 @@
+     fn request_decorations(&self, mut decorations: crate::WindowDecorations) {
+         let mut state = self.0.state.borrow_mut();
+ 
++        // Motif controls native chrome independently of support for client insets.
++        // https://github.com/rust-windowing/winit/blob/master/src/platform_impl/linux/x11/util/hint.rs#L53-L87
++        let hints_data: [u32; 5] = match decorations {
++            WindowDecorations::Server => [1 << 1, 0, 1, 0, 0],
++            WindowDecorations::Client => [1 << 1, 0, 0, 0, 0],
++        };
++
+         if matches!(decorations, crate::WindowDecorations::Client)
+             && !state.client_side_decorations_supported
+         {
+             log::info!(
+                 "x11: no compositor present, falling back to server-side window decorations"
+             );
+             decorations = crate::WindowDecorations::Server;
+         }
+ 
+-        // https://github.com/rust-windowing/winit/blob/master/src/platform_impl/linux/x11/util/hint.rs#L53-L87
+-        let hints_data: [u32; 5] = match decorations {
+-            WindowDecorations::Server => [1 << 1, 0, 1, 0, 0],
+-            WindowDecorations::Client => [1 << 1, 0, 0, 0, 0],
+-        };
+-
+         let success = check_reply(
+             || "X11 ChangeProperty for _MOTIF_WM_HINTS failed.",
+             self.0.xcb.change_property(

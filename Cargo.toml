@@ -9,6 +9,7 @@ notify = "8.2.2"
 
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }
+gpui = { path = "vendor/gpui" }
 
 [build-dependencies]
 embed-resource = "3.0.12"

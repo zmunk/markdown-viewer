@@ -955,7 +955,11 @@ fn main() {
             cx.on_action(|_: &Quit, cx| cx.quit());
             set_view_menu(cx, true);
         }
-        let options = WindowOptions::default();
+        let options = WindowOptions {
+            #[cfg(target_os = "linux")]
+            window_decorations: Some(gpui::WindowDecorations::Client),
+            ..WindowOptions::default()
+        };
         if let Err(error) = cx.open_window(options, |window, cx| {
             let fallback_title = display_path(&path);
             let view = cx.new(|cx| MarkdownViewer::new(path, installed_fonts, cx));
@@ -969,7 +973,7 @@ fn main() {
             #[cfg(target_os = "linux")]
             {
                 window.set_app_id("markdown-viewer");
-                linux_chrome::force_window_chrome(&title);
+                linux_chrome::set_window_icon();
             }
             viewer.focus.focus(window);
             #[cfg(target_os = "windows")]
